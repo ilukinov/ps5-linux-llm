@@ -1,0 +1,5 @@
+#!/bin/sh
+# usage: ps5start "KEY=val KEY2=val"  -- writes ~/llama.env, restarts llama.service, waits for health, prints load time + memory
+ssh -o BatchMode=yes ps5@ps5.local "printf '%s\n' $1 > ~/llama.env; pkill -x llama-server; true"
+ssh -t ps5@ps5.local sudo systemctl restart llama.service
+ssh -o BatchMode=yes ps5@ps5.local "s=\$(date +%s); sleep 5; while :; do c=\$(curl -s -o /dev/null -w '%{http_code}' localhost:8081/health); [ \"\$c\" = 200 ] && break; systemctl is-active -q llama.service || { echo DIED; journalctl -u llama.service -n 8 --no-pager | cut -c1-200; exit 1; }; sleep 3; done; echo load_s=\$((\$(date +%s)-s)); journalctl -u llama.service --since \"-20min\" --no-pager | grep -E ' E |fused_ops|buffer size' | cut -c1-200 | tail -6; free -m | sed -n 2,3p; echo gtt_used=\$((\$(cat /sys/class/drm/card0/device/mem_info_gtt_used)/1048576))MiB"

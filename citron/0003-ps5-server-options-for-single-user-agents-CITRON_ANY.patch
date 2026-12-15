@@ -1,0 +1,101 @@
+From 14e550a8a2237355cb2030102eaf80e342d82733 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sun, 13 Dec 2026 18:24:23 -0700
+Subject: [PATCH 3/3] ps5: server options for single-user agents:
+ CITRON_ANY_MODEL, effort from chat_template_kwargs, CITRON_SHARED_CACHE with
+ a pinned system-prompt checkpoint
+
+---
+ lib/citron/prompt_cache.rb |  7 ++++---
+ lib/citron/server.rb       | 15 +++++++++++++--
+ 2 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/lib/citron/prompt_cache.rb b/lib/citron/prompt_cache.rb
+index a2a172c..36ca25b 100644
+--- a/lib/citron/prompt_cache.rb
++++ b/lib/citron/prompt_cache.rb
+@@ -29,7 +29,8 @@ module Citron
+       @checkpoints = {}
+     end
+ 
+-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
++    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, prefix: 0, &emit)
++      @pinned = prefix if prefix.positive?
+       sampling = sampling.for_generation(@vocab, ids)
+       bind(sampling,ids.size-1)
+       boundary = ids.size - 1
+@@ -48,7 +49,7 @@ module Citron
+       @drafter&.flush_injection
+       while @target.position < boundary
+         pos = @target.position
+-        stop = [boundary, (pos / SPACING + 1) * SPACING].min
++        stop = [boundary, (pos / SPACING + 1) * SPACING, (prefix if prefix > pos)].compact.min
+         if @drafter && stop-pos > 2048
+           # Everything before this suffix falls out of the drafter's sliding window.
+           @drafter.rewind(nil)
+@@ -179,7 +180,7 @@ module Citron
+     end
+ 
+     def checkpoint(position)
+-      @checkpoints.delete_if { |n,_| n % SPACING != 0 }
++      @checkpoints.delete_if { |n,_| n % SPACING != 0 && n != @pinned }
+       bytes = state_bytes
+       return if bytes > @budget
+       @checkpoints.shift while !@checkpoints.empty? &&
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index 247f374..85c70ac 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -135,7 +135,7 @@ module Citron
+                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
+                  data = JSON.parse(req.body.to_s)
+                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+-                 return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
++                 return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name && !ENV['CITRON_ANY_MODEL']
+                  return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
+                else return error(res, 404, 'Unknown endpoint')
+                end
+@@ -191,6 +191,8 @@ module Citron
+         raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
+         effort = @reasoning
+         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
++        # llama.cpp-style clients (e.g. Pi) send the effort level as a chat template argument
++        effort = kwargs['reasoning_effort'] if kwargs['reasoning_effort'] && kwargs['enable_thinking'] != false
+         effort = data['reasoning_effort'] if data['reasoning_effort']
+       end
+       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
+@@ -198,6 +200,14 @@ module Citron
+       text = chat ? conversation.prompt(sampling) : data['prompt']
+       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+       ids = Vocab.tokens(@vocab, text)
++      # Single-user servers (CITRON_SHARED_CACHE): pin a checkpoint at the end of the leading system message so a new
++      # conversation with the same system prompt and tools resumes from it instead of prefilling it again.
++      @prefix_mark = 0
++      msgs = data['messages']
++      if chat && ENV['CITRON_SHARED_CACHE'] && msgs.size > 1 && msgs[0].is_a?(Hash) && %w[system developer].include?(msgs[0]['role'])
++        head = Vocab.tokens(@vocab, Chat.new([msgs[0]], data.fetch('tools',[]), data.fetch('tool_choice','auto')).prompt(sampling))
++        @prefix_mark += 1 while @prefix_mark < head.size && @prefix_mark < ids.size-1 && head[@prefix_mark] == ids[@prefix_mark]
++      end
+       room = @capacity - ids.length
+       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
+       pre_encode = data['n_predict'] == 0 && !data.key?('max_tokens') && !data.key?('max_completion_tokens')
+@@ -216,6 +226,7 @@ module Citron
+       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
+               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
+       cache_key = data.fetch('prompt_cache_key',conversation_id)
++      cache_key = nil if ENV['CITRON_SHARED_CACHE']
+       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+       reuse = data.fetch('cache_prompt',true)
+       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
+@@ -284,7 +295,7 @@ module Citron
+       call_bytes = nil
+       calls = 0
+       reason = catch(:stop) do
+-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
++        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, prefix: @prefix_mark || 0) do |id|
+           timings.record_token
+           if call_bytes && id == @tool_end
+             body = call_bytes.force_encoding('UTF-8').scrub
+-- 
+2.53.0
+

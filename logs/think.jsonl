@@ -1,0 +1,12 @@
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "intervals", "seed": 0, "pass": true, "err": "", "completion_tokens": 657, "reasoning_chars": 786, "tg_tps": 100.4, "wall_s": 36.5}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "lru", "seed": 0, "pass": true, "err": "", "completion_tokens": 1423, "reasoning_chars": 2664, "tg_tps": 98.8, "wall_s": 23.5}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "calc", "seed": 0, "pass": true, "err": "", "completion_tokens": 1947, "reasoning_chars": 4669, "tg_tps": 99.8, "wall_s": 30.1}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "wordwrap", "seed": 0, "pass": true, "err": "", "completion_tokens": 1601, "reasoning_chars": 4947, "tg_tps": 98.8, "wall_s": 25.8}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "intervals", "seed": 1, "pass": true, "err": "", "completion_tokens": 766, "reasoning_chars": 1430, "tg_tps": 99.0, "wall_s": 18.9}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "lru", "seed": 1, "pass": true, "err": "", "completion_tokens": 1697, "reasoning_chars": 3672, "tg_tps": 99.4, "wall_s": 27.5}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "calc", "seed": 1, "pass": false, "err": "ValueError: invalid character ' ' at position 11", "completion_tokens": 2393, "reasoning_chars": 4761, "tg_tps": 98.5, "wall_s": 30.7}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "wordwrap", "seed": 1, "pass": true, "err": "", "completion_tokens": 1115, "reasoning_chars": 2941, "tg_tps": 100.5, "wall_s": 11.5}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "intervals", "seed": 2, "pass": true, "err": "", "completion_tokens": 842, "reasoning_chars": 730, "tg_tps": 101.2, "wall_s": 8.7}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "lru", "seed": 2, "pass": true, "err": "", "completion_tokens": 1422, "reasoning_chars": 2337, "tg_tps": 101.7, "wall_s": 14.4}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "calc", "seed": 2, "pass": true, "err": "", "completion_tokens": 3269, "reasoning_chars": 8822, "tg_tps": 98.7, "wall_s": 33.5}
+{"label": "citron-emu-iq2xxs", "effort": "xhigh", "task": "wordwrap", "seed": 2, "pass": true, "err": "", "completion_tokens": 4829, "reasoning_chars": 15243, "tg_tps": 98.5, "wall_s": 49.5}

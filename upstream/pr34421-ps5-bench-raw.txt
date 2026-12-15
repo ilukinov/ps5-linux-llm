@@ -1,0 +1,24 @@
+=== llama.cpp-base a96a04da0 vulkan: disable FA q_in_regs on discrete RDNA3 above head si
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |           pp512 |        507.73 ± 4.54 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |            tg64 |         71.47 ± 0.22 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |  pp512 @ d32768 |        336.39 ± 4.25 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |   tg64 @ d32768 |         60.68 ± 0.85 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |  pp512 @ d65536 |        275.85 ± 1.28 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |   tg64 @ d65536 |         56.30 ± 0.04 |
+=== llama.cpp-pr d9f6e87eb vulkan: support the internal op ggml_internal_top_k_rows
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |           pp512 |        509.99 ± 9.32 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |            tg64 |         70.56 ± 0.74 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |  pp512 @ d32768 |        399.56 ± 0.84 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |   tg64 @ d32768 |         62.87 ± 0.10 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |  pp512 @ d65536 |       376.95 ± 13.50 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |   tg64 @ d65536 |         58.51 ± 0.27 |
+=== llama.cpp b7cf6ffe1 server : keep the oldest context checkpoint when making room
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |           pp512 |        494.98 ± 7.19 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |            tg64 |         69.73 ± 0.53 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |  pp512 @ d32768 |        384.11 ± 1.03 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |   tg64 @ d32768 |         60.20 ± 0.18 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |  pp512 @ d65536 |        376.90 ± 4.35 |
+| qwen4exp 35B.A3B IQ2_XXS - 2.0625 bpw |  21.78 GiB |    56.38 B | Vulkan     | 999 |      256 |   q8_0 |   q4_0 |   1 |       mmap |    1 |   tg64 @ d65536 |         56.59 ± 0.15 |
+	deviceName         = AMD Custom Zen 2 (Oberon) (RADV GFX1013)
+	driverInfo         = Mesa 26.2.4-1ubuntu1~26.04.1
+7.3.3

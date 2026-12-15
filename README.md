@@ -1,0 +1,105 @@
+# Qwen4-35B-A3B on a PS5 (Linux, Vulkan)
+
+A 35B mixture-of-experts model running locally on a jailbroken PlayStation 5 under Linux, served over an
+OpenAI-compatible API and used as a coding agent backend ([Pi](https://pi.dev)). Everything here was measured on one
+console: PS5 CFI-1115A, firmware 5.00, Ubuntu 26.04 via ps5-linux-loader v2.5, booted from a Samsung T7 USB SSD.
+
+**Current setup:** [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan) with the six patches in [`citron/`](citron/),
+model `UD-IQ2_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), 128k context.
+
+| | tok/s |
+|---|---|
+| writing (new code, prose) | **~97–100** |
+| writing copy-heavy output (file edits), with n-gram speculation | **150–200** |
+| prompt reading | ~430–550 (2.8k–69k tokens) |
+| context | 128k tokens, one GPU arena of ~12.1–12.4 GiB |
+| follow-up turn of an agent session | ~2 s (cached prefix) |
+
+For comparison on the same console: PS5LM (the native homebrew app) on FW 5.00 ~30 tok/s; llama.cpp on PS5 Linux 53–68 tok/s
+without speculation, 85 with MTP + n-gram.
+
+## What made it work
+
+1. **Linux instead of the PS5 homebrew app.** On FW 5.00 the app waits on GPU fences (30 tok/s); Linux has no such latency.
+2. **USB SSD on a 10 Gbps cable.** At USB 2.0 the 23 GB model loads in 11 minutes; at 10 Gbps in ~35 s.
+3. **A bigger GPU memory window:** `ttm.pages_limit=3670016` on the kernel command line (14 GiB GTT; the default 8 GiB is too small).
+4. **Citron ported to RDNA2** (patches 1–2): Citron targets the RX 7900 XTX and its WMMA matrix cores, which the PS5 GPU
+   (gfx1013) lacks. Patch 2 adds non-matrix fallbacks for the six WMMA shaders (`-DNO_COOPMAT`); patch 1 lifts the GPU check
+   and uses the weight arena in place on unified memory.
+5. **Agent-friendly server** (patches 3–4): accept any model id, read the reasoning effort from `chat_template_kwargs`,
+   share one prompt cache across sessions with a pinned system-prompt checkpoint, and an hour-long request-read timeout so
+   parallel subagent requests queue instead of failing.
+6. **`MADV_RANDOM` on the mmapped per-layer embedding table** (patch 5): USB disks often have a huge read-ahead; without it
+   every new prompt stalled 5–10 s reading gigabytes.
+7. **N-gram (prompt-lookup) speculation** (patch 6): when the recent tokens occurred earlier in the context, propose up to 7
+   following tokens and verify them in one pass. Exact sampling, no drafter model, no extra memory. About 2x on edits,
+   no loss on new text; +7% overall in agent tasks.
+
+Tried and not worth it on this hardware: the DFlash2 drafter (−18 to −35% on prose, needs 64k context), GPU governor tweaks,
+RustingStrata (OOM at 128k), HarnessMM. Details and numbers for everything are in [NOTES.md](NOTES.md).
+
+## Setup
+
+You need a PS5 that can run ps5-linux-loader (jailbreak without kstuff, then send the loader), a USB SSD
+with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and host `ps5.local`; adjust to yours.
+
+1. **Kernel command line** (`/boot/efi/cmdline.txt`): append `ttm.pages_limit=3670016`. Keep a backup of the original.
+   Optional: boot to `multi-user.target` (no desktop) to free memory.
+2. **Model** into `~/models`: both shards of `UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-0000{1,2}-of-00002.gguf`
+   from unsloth/Qwen4-35B-A3B-GGUF (23.4 GB).
+3. **Citron** at upstream commit `1dae5ce`, with the patches:
+   ```sh
+   git clone https://github.com/kazuho/citron ~/citron && cd ~/citron
+   git checkout -b ps5 1dae5ce && git am /path/to/this/repo/citron/000*.patch
+   mkdir -p ps5 && cp /path/to/this/repo/citron/glslc-wrapper ps5/glslc && chmod +x ps5/glslc
+   PATH=$PWD/ps5:$PATH JOBS=4 rake      # the wrapper builds shaders with -DNO_COOPMAT; more jobs can run out of memory
+   rake chat_ui
+   ```
+   Install Citron's build dependencies first (see its README: Ruby with headers, Rake, CMake, compilers with OpenMP, Vulkan
+   headers, `glslc`, the `webrick` gem).
+4. **Service:** copy `ps5/run-llama.sh` to `~/`, `ps5/llama-profile` to `~/bin/`, the `ps5/*.env` profiles to `~/profiles/`,
+   `ps5/citron.env` to `~/llama.env`, and `ps5/llama.service` to `/etc/systemd/system/`, then
+   `sudo systemctl enable --now llama.service`. The service needs `SupplementaryGroups=render video`, or it silently runs on the CPU.
+   The first requests after a start compile shaders; `run-llama.sh` sends warm-up prompts (put any ~5k-token text in
+   `~/citron-warmup.txt` to warm up the long-prompt shaders too).
+5. **Client:** any OpenAI-compatible client at `http://ps5.local:8081/v1`, model id `qwen4-35b-a3b` (any id is accepted).
+   For Pi, add a provider to `~/.pi/agent/models.json`:
+   ```json
+   {"providers": {"ps5": {"baseUrl": "http://ps5.local:8081/v1", "api": "openai-completions", "apiKey": "none",
+     "compat": {"thinkingFormat": "chat-template", "maxTokensField": "max_tokens", "supportsDeveloperRole": false,
+       "chatTemplateKwargs": {"enable_thinking": {"$var": "thinking.enabled"},
+                              "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": true}}},
+     "models": [{"id": "qwen4-35b-a3b", "reasoning": true, "input": ["text"], "contextWindow": 131072, "maxTokens": 32768}]}}}
+   ```
+
+**Security:** the server has no authentication and listens on all interfaces. Keep it on a trusted LAN.
+
+Other profiles (`llama-profile coding|long|swift|citron`) run llama.cpp instead; they need llama.cpp built with Vulkan
+(see [NOTES.md](NOTES.md) for flags, the `vulkan-top-k-rows/` port, which upstream has since superseded, and `upstream/` for
+the llama.cpp fixes).
+
+## Known limits
+
+- 16 GB is shared by CPU and GPU: two long (60k-token) conversations alternating cannot both stay cached, so each switch
+  re-reads the whole context (~2.5 min).
+- Citron rebuilds its GPU graph (~25 s) when top-k or the penalties change between requests; the profile pins
+  `--presence-penalty 0`.
+- Prompt reading is limited by the emulated matrix math (no WMMA on RDNA2).
+
+## Layout
+
+| path | what |
+|---|---|
+| `citron/` | Citron patches 0001–0006, `glslc-wrapper`, server benchmark scripts |
+| `ps5/` | systemd service, `run-llama.sh`, profiles, `llama-profile` |
+| `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`) and a restart helper |
+| `results/`, `logs/` | raw benchmark data |
+| `upstream/` | llama.cpp fix and benchmark comments posted upstream |
+| `vulkan-top-k-rows/` | Vulkan kernel for Qwen4's sparse attention in llama.cpp (superseded upstream) |
+| `NOTES.md` | the full lab notebook, in order |
+
+## License
+
+MIT, see [LICENSE](LICENSE). The patches in `citron/` modify [kazuho/citron](https://github.com/kazuho/citron) (MIT) and
+those in `upstream/` and `vulkan-top-k-rows/` modify [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT); they keep
+their projects' licenses. Model weights are not included.

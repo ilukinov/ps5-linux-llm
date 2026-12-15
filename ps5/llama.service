@@ -1,0 +1,16 @@
+[Unit]
+Description=llama.cpp server (Qwen4-35B-A3B) on :8081
+After=network-online.target ps5boost.service
+Wants=network-online.target
+
+[Service]
+User=ps5
+SupplementaryGroups=render video
+EnvironmentFile=-/home/ps5/llama.env
+ExecStart=/bin/sh /home/ps5/run-llama.sh
+Restart=on-failure
+RestartSec=10
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

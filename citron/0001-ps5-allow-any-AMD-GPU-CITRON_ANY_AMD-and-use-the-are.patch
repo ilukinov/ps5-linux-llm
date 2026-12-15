@@ -1,0 +1,69 @@
+From fc91729f88365c9b60ec4413c8867430708b040b Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sun, 13 Dec 2026 17:00:24 -0700
+Subject: [PATCH 1/3] ps5: allow any AMD GPU (CITRON_ANY_AMD) and use the arena
+ in place on unified memory (CITRON_UMA)
+
+---
+ src/compute.c | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/src/compute.c b/src/compute.c
+index f44cd53..dbe7945 100644
+--- a/src/compute.c
++++ b/src/compute.c
+@@ -62,8 +62,10 @@ void citron_free(Compute *c) {
+         }
+         if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
+         vkFreeMemory(c->device, c->local_memory, NULL);
+-        vkDestroyBuffer(c->device, c->buffer, NULL);
+-        vkFreeMemory(c->device, c->memory, NULL);
++        if (c->memory != c->local_memory) {
++            vkDestroyBuffer(c->device, c->buffer, NULL);
++            vkFreeMemory(c->device, c->memory, NULL);
++        }
+         if (c->owns_device) vkDestroyDevice(c->device, NULL);
+     }
+     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
+@@ -172,7 +174,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
+             for (uint32_t i = 0; i < count; ++i) {
+                 if (index >= 0 && i != (uint32_t)index) continue;
+                 vkGetPhysicalDeviceProperties(devices[i], props);
+-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
++                if (props->vendorID == 0x1002 && (strstr(props->deviceName, "7900 XTX") || getenv("CITRON_ANY_AMD"))) {
+                     *gpu = devices[i];
+                     free(devices);
+                     return VK_SUCCESS;
+@@ -439,6 +441,16 @@ int citron_upload_region(Compute *c, Compute *owner, uint32_t offset) {
+             return VK_ERROR_INITIALIZATION_FAILED;
+         c->local_buffer = owner->local_buffer;
+         c->borrows_local = 1;
++    } else if (getenv("CITRON_UMA")) {
++        // Unified memory (APU): the host-visible arena already lives in GPU-reachable memory, so use it in place
++        // instead of a second full-size device copy, which would double the peak footprint.
++        c->local_buffer = c->buffer;
++        c->local_memory = c->memory;
++        VkDescriptorBufferInfo db = {c->local_buffer, 0, c->bytes};
++        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
++        vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
++        return VK_SUCCESS;
+     } else {
+         CHECK(allocate_local(c));
+     }
+@@ -500,8 +512,10 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
+             if (!(spans[i].device>>32))
+                 memcpy((char *)c->mapped+spans[i].host,(char *)mapped+spans[i].device,spans[i].bytes);
+     vkUnmapMemory(c->device,allocation);
+-    vkDestroyBuffer(c->device,upload,NULL);
+-    vkFreeMemory(c->device,allocation,NULL);
++    if (allocation!=c->local_memory) {
++        vkDestroyBuffer(c->device,upload,NULL);
++        vkFreeMemory(c->device,allocation,NULL);
++    }
+     if (rc==VK_SUCCESS && c->host_table_bytes) {
+         VkDescriptorBufferInfo db={c->buffer,0,bytes+c->host_table_bytes};
+         VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=c->set,.dstBinding=1,
+-- 
+2.53.0
+

@@ -1,0 +1,122 @@
+# Lab notes: Qwen4-35B-A3B on PS5 Linux (chronological)
+
+PS5 CFI-1115A, FW 5.00, ps5-linux loader v2.5, Ubuntu 26.04 on a Samsung T7 (10 Gbps cable).
+Endpoint: `http://ps5.local:8081/v1` (OpenAI-compatible, no API key, open to the LAN).
+
+## Results (2026-12-12)
+
+| | PS5LM (FW 5.00) | Linux, coding profile |
+|---|---|---|
+| writing new code | ~30 tok/s | **85 tok/s** |
+| editing a file | ~30 tok/s (179 with ngram) | **130-136 tok/s** |
+| output at 26k context | ~30 tok/s | **88-90 tok/s** |
+| prompt reading | 306 tok/s @15k | 450-500 @26-46k, ~400 @119k |
+| context | 64k | **128k** (coding), **192k** (long) |
+| follow-up agent turn on a 26k conversation | | 1.5 s (prefix reuse) |
+
+## Profiles (on the PS5)
+
+`~/bin/llama-profile citron|swift|coding|long|show` switches and restarts the server (systemd `llama.service`, starts at boot).
+
+- **swift** (default): UkisAI Swift Qwen4-35B-A3B, GSQ-RCO IQ2_S, 128k, ngram-mod only (MTP OOMs at 128k and at 100k). Thinks ~45% less than base, so answers finish ~35% sooner despite lower raw tok/s. Held two 109k prompts back to back.
+- **coding**: base model, 128k, MTP (3 drafts) + ngram-mod drafting. Peak GPU memory ~13.0 of 14 GiB at 119k.
+- **long**: 192k, ngram-mod only (MTP does not fit). 50 tok/s output at 180k.
+
+Both use the Q8_0 engram table via `--ple` (same speed as the bundled IQ4_NL table, ~14x lower table error).
+
+## Swift and RustingStrata (2026-12-12, evening)
+
+Thinking test (`mac/think.py`: 4 coding tasks x 3 seeds, xhigh, temp 1.0, answers run against hidden asserts; `results/think-swift-vs-base.jsonl`):
+
+| model | correct | output tokens | total time | raw tok/s (new code / edit / 26k) |
+|---|---|---|---|---|
+| base UD-IQ2_XXS, MTP | 10/12 | 22.8k | 319 s | 82 / 132 / 87 |
+| Swift IQ2_XXS (UkisAI's own quant), MTP | 9/12 | 19.9k | 322 s | 72 / 123 / 89 |
+| Swift GSQ-RCO IQ2_S, no MTP | 10/12 | 12.3k | 206 s | 66 / 129 / 60 |
+
+Small sample: treat the correctness column as "no worse", not "better". The Swift IQ2_XXS quant kept little of Swift's shorter thinking; the GSQ-RCO quant kept it.
+The GSQ-RCO single file is shard 1 of a split; llama.cpp needs split names, so `~/models/GSQ-IQ2_S-0000{1,2}-of-00002.gguf` are symlinks (shard 2 -> the identical n-gram table from the Swift IQ2_XXS download).
+
+RustingStrata 1.8.2 (pure-Rust engine, Vulkan; not the CUDA/HIP-only Strata) runs on the PS5 GPU: `bench` gave 508 pp / 86 tg at 128k ctx (q8 KV, MTP 3, 10% of experts on CPU), 340 pp / 75 tg at 26k depth. Its `serve` at 128k ran the PS5 out of memory and wedged the amdgpu driver (needed a reboot). Its in-place expert mapping is HIP-only. Not adopted: no faster than llama.cpp here and less memory headroom.
+
+## Upstream work and the current build (2026-12-12, night)
+
+The PS5 runs branch `ps5` in `~/llama.cpp`: upstream a96a04d + PR #34421 (jeffbolznv's Vulkan port of `ggml_internal_top_k_rows`, which replaced ours: +19% / +37% prompt reading at 32k / 64k vs master, ours was equal or slower) + our server fix `upstream/0001-server-keep-the-oldest-context-checkpoint.patch`.
+
+The server fix: with `-ctxcp 2` the make-room loop evicted the oldest checkpoint, which is the one at the end of the system/tools prefix, so every new Pi chat after another conversation re-read ~9.7k tokens (26 s). Keeping it: 1.5 s. The RAM prompt cache (`-cram`) does not help with this.
+
+Not posted anywhere: draft comments in `upstream/` for PR #34421 (our PS5 benchmarks) and PR #34490 (the eviction fix). Upstream's AGENTS.md: you are responsible for every line, post only after review, one open PR at a time for a first-time contributor.
+
+Shelved: the MTP draft-vocab subset from halo-box/strix-llama.cpp (#101 + #289, ~+10% decode with MTP): 8 conflicts against upstream, and it only helps the MTP profiles.
+
+## Citron port (2026-12-13)
+
+[kazuho/citron](https://github.com/kazuho/citron) (MIT, Ruby + Vulkan GLSL, Qwen4-only, written for an RX 7900 XTX) runs on the PS5 with two local patches in `citron/` (PS5 tree: `~/citron`, branch `ps5`):
+
+1. `CITRON_ANY_AMD=1` lifts the 7900 XTX check; `CITRON_UMA=1` uses the loaded arena in place instead of staging it and copying it to a second GPU buffer (on 16 GB of shared memory the copy ran out of memory at 32k context).
+2. `-DNO_COOPMAT` shader fallbacks: the six prompt shaders that use WMMA (RDNA3 matrix cores; RADV aborts with `Unsupported opcode v_wmma` on gfx1013) get a stand-in with the same lane layout (`shaders/coopmat_emu.glsl`); the two hot ones (dense backbone, routed experts) read A rows straight from shared memory. Build with the `glslc-wrapper` first in PATH. fp16 and 16-bit storage are enabled without cooperative matrices.
+
+UD-IQ2_XXS, 128k context, no speculative decoding, server mode after warm-up (`citron/sbench.sh`):
+
+| | Citron (ported) | llama.cpp coding profile (MTP + ngram) |
+|---|---|---|
+| output, short prompt | **100 tok/s** | 85 |
+| output after 22.7k tokens | 84-95 tok/s | 88 |
+| prompt reading, 2.8k | 503 tok/s | ~500 |
+| prompt reading, 22.7k | **547 tok/s** | ~450-500 |
+| peak GPU memory at 128k | 12.4 GiB | ~13.0 GiB |
+| coding test (`mac/think.py`, xhigh, 12 runs) | 11/12, 22.0k tokens, 311 s | 10/12, 22.8k tokens, 319 s |
+
+**Default since 2026-12-13 evening:** `llama-profile citron` (`ps5/citron.env`); `run-llama.sh` starts Citron on :8081 when `ENGINE=citron`, so Pi needs no change and it starts at boot. Patch 3 adds server options for a single-user agent: `CITRON_ANY_MODEL` (accept Pi's model id), the effort level from `chat_template_kwargs`, and `CITRON_SHARED_CACHE` (ignore per-session cache keys; pin a checkpoint at the end of the system message). Measured with Pi: a new session after another conversation reuses 9.6k of 9.7k tokens and answers in 2 s (24 s before); a tool-using fix-the-bug task completed in 52 s.
+
+Gotchas: Citron rebuilds its whole GPU graph (~25 s, reloads weights) when top-k or the presence/repetition penalties change between requests; its default presence penalty is 1.5 with thinking off and 0 with it on, so the profile pins `--presence-penalty 0` (llama.cpp's default). The first requests after a start compile shaders; `run-llama.sh` sends a short and a ~5k-token warm-up. Swift (IQ2_S, 12.5 GiB), the DFlash2 drafter and full 128k sessions are untested. Profiled prefill is now arithmetic-bound in both big kernels (emulated backbone ~36%, Citron's own expert kernel ~28%).
+
+## What mattered, in order
+
+1. **Linux instead of PS5LM on FW 5.00**: the FW 5.00 GPU completion latency is gone (30 -> 53 tok/s with the same settings).
+2. **A 10 Gbps cable for the T7**: the first cable linked at USB 2.0 (480M); model load went from 11 min to ~35 s.
+3. **GPU memory limit**: `ttm.pages_limit=3670016` in `/boot/efi/cmdline.txt` (14 GiB GTT; default 8 GiB). Backup: `cmdline.txt.orig`.
+4. **Flags**: `--no-host -lm mmap` (otherwise GTT overflow or OOM), `-ctxcp 2 -cram 0` (llama.cpp defaults keep up to 8 GB of prompt cache in RAM and swap), `-ub 256` (512 OOMs at >100k).
+5. **Speculative decoding**: `--spec-type ngram-mod,draft-mtp --spec-draft-n-max 3` (4 drafts is slower).
+6. **Vulkan `top_k_rows` port** (`vulkan-top-k-rows/`): Qwen4's sparse attention op had CPU/CUDA kernels only, so llama.cpp fell back to dense masked attention. With the port: prompt reading +27% at 95k, -500 MB peak GPU memory, which is what lets MTP run at 128k. Passes all 54 `test-backend-ops` cases. Apply: `python3 -I apply.py ~/llama.cpp top_k_rows.comp`, rebuild. Base commit in `BASE_COMMIT`.
+7. Headless: `multi-user.target`, printing/modem/avahi/fwupd/oomd disabled, `SupplementaryGroups=render video` in the service (without it the service silently runs CPU-only).
+
+Tried, no gain: CPU/GPU boost (`ps5_control`, GPU-bound), f16 KV (does not fit), quantized MTP KV (slower), `RADV_PERFTEST=cswave32` (noise), batch 512 (OOM at >100k).
+Other engines (Strata, PolyStrata, NInfer, Basalt): CUDA/HIP only, none runs on gfx1013 via Vulkan.
+
+## Boot routine
+
+Fresh PS5 boot -> jailbreak **without kstuff** -> send `ps5-linux-loader.elf` to port 9021 -> wait for solid orange -> power button.
+The server starts by itself ~90 s after boot.
+
+## Mac-side tools (`mac/`)
+
+`ps5start "KEY=val ..."` restart with a temporary config; `suite.py LABEL` coding benchmark; `bench.py HOST N...` long-context benchmark.
+
+### Citron with Pi subagents (2026-12-13, later)
+- **502 connect-refused** = the kernel OOM-killed Citron (GPU arena ~12.1 GiB + Ruby's parked-session cache on a 15 GiB machine); systemd restarts it in ~1 min. Now `--cache-ram 512` (was 1024) plus `MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=2` so freed cache buffers go back to the OS. Free memory under load went from ~0.8 to ~1.7 GiB.
+- **500 Inference failed** = WEBrick's 30 s request-read timeout: while the GPU works, Ruby's interpreter lock is held, so a parallel subagent request could not be read. Patch 4 raises it to an hour; parallel requests now just wait their turn.
+- Not fixable within 16 GB: two 60k-token conversations alternating (main agent + subagent) cannot both stay cached, so each switch re-reads the whole context (~2.5 min at 400 tok/s).
+
+### Speedups explored (2026-12-14)
+- **Fixed: 5-10 s stall on every new conversation (patch 5).** Citron reads the Qwen4 PLE n-gram table (~11 GB, second GGUF shard) through mmap. The USB SSD's read-ahead is 64 MiB, so a 1-token request read 3.5-7 GB. `MADV_RANDOM` on the mapping: short new prompt 0.3-0.5 s instead of 5-10 s, 0-5 MB read. Cold 22k prefill unchanged (~455 tok/s); a repeated identical 22k prompt was faster with the old behaviour (549 vs ~460) because the big reads happened to cache it.
+- **No gain: GPU governor.** `ps5_control --boost on` already runs at boot; devfreq `simple_ondemand` reaches 2.23 GHz under load. `performance` changed decode +1%, prefill within noise.
+- **N/A on PS5:** BC-250 tricks (40-CU unlock, cyan-skillfish governor) — the PS5 kernel already reports 36 active CUs and clocks are managed by `ps5-gpufreq`.
+- **Tested, not worth it: DFlash2 drafter.** Two blockers on our UD-IQ2_XXS target: the drafter borrows the target's token embedding (IQ4_NL, not accepted; a one-word whitelist change works since it is a CPU gather) and output head (Q5_K; the drafter's head shaders read only Q8_0/Q6_K), so we built a drafter carrying its own Q6_K head (`~/add-head.py` + `llama-quantize --tensor-type '^output\.weight=q6_k'`, 968 MB). With it, 128k context no longer fits (Vulkan -2); at 64k, sampled decode: code +14% (thinking off) / +6% (on), prose -35% / -18%. Reverted; drafter files kept in `~/models`.
+
+### N-gram speculation in Citron (2026-12-14)
+
+Idea from Betelgeuse's `ngram-mod` (its other tricks are NVIDIA-specific or solve VRAM limits a unified-memory PS5 does not have).
+Citron patch `citron/0006`: when the last tokens (a 4-token match by default, `CITRON_NGRAM_MIN`) occurred earlier in the context,
+propose up to 7 following tokens and check them in one verifier pass. Exact sampling (deterministic drafts through DFlash2's
+rejection sampler), no drafter weights, 128k context still fits. On by default in the `citron` profile (`CITRON_NGRAM=1`).
+
+| tok/s | new code | prose | edit (echo a file with changes) |
+|---|---|---|---|
+| Citron before | 97 | 96–98 | 99–101 |
+| Citron + n-gram | 97–99 | 95–105 | **154–198** |
+| llama.cpp + ngram-mod, for comparison | 66–68 | 67–68 | 67–114 |
+
+Pi task suite (12 tasks x 2 rounds): output 97 → 104 tok/s overall (most of the output is new reasoning), 46% of drafted tokens
+accepted, 23/24 tasks passed (the miss is a model error also seen without n-gram). Prompt reading is unchanged within noise
+(494 vs 542 tok/s at 5.5k, 456 vs 424 at 69k).

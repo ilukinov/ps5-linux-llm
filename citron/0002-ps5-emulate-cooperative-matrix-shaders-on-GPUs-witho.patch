@@ -1,0 +1,557 @@
+From b4ad47d7ab4b0aee6c17063bded60137adb54358 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sun, 13 Dec 2026 17:52:20 -0700
+Subject: [PATCH 2/3] ps5: emulate cooperative-matrix shaders on GPUs without
+ WMMA (NO_COOPMAT), enable fp16 without cooperative matrices
+
+---
+ shaders/coopmat_emu.glsl             | 72 ++++++++++++++++++++++++++++
+ shaders/prompt_attention.comp        | 42 ++++++++++++----
+ shaders/qwen4_dense_wmma.comp        | 60 ++++++++++++++++++++++-
+ shaders/qwen4_iq4_matrix_prompt.comp | 21 +++++++-
+ shaders/qwen4_routed_wmma.comp       | 51 +++++++++++++++++++-
+ shaders/qwen4_scores_matrix.comp     | 22 ++++++++-
+ shaders/qwen4_sparse_matrix.comp     | 28 +++++++++--
+ src/compute.c                        |  4 +-
+ 8 files changed, 281 insertions(+), 19 deletions(-)
+ create mode 100644 shaders/coopmat_emu.glsl
+
+diff --git a/shaders/coopmat_emu.glsl b/shaders/coopmat_emu.glsl
+new file mode 100644
+index 0000000..c426bb1
+--- /dev/null
++++ b/shaders/coopmat_emu.glsl
+@@ -0,0 +1,72 @@
++// Cooperative-matrix emulation for GPUs without WMMA (RDNA2, e.g. the PS5's gfx1013).
++// It reproduces the RDNA3 wave32 16x16x16 fragment layout that the shaders index directly:
++//   A: lane n holds row n%16, elements k = 0..15 (both half-waves hold the same rows);
++//   B: lane n holds column n%16, elements k = 0..15;
++//   accumulator: lane n holds column n%16, rows 2*e + n/16 for element e = 0..7.
++// The pipelines request a subgroup size of 32. Products are formed in FP32 (exact for
++// binary16 inputs) and accumulated in FP32, so results match WMMA up to summation order.
++// The including shader declares the subgroup shuffle, float16, int8 and integer-dot extensions under
++// NO_COOPMAT and includes this file after its MAT definition.
++
++#define EMU_H float16_t[16]
++#define EMU_F float[8]
++#define EMU_I int[8]
++#define EMU_Q uint[4]
++#define EMU_F_ZERO float[8](0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0)
++#define EMU_I_ZERO int[8](0,0,0,0,0,0,0,0)
++// MAT(T,U) of the shaders maps by element type: half A/B, int8 A/B, float or int accumulator.
++#define EMU_T_float16_t EMU_H
++#define EMU_T_int8_t EMU_Q
++#define EMU_T_float EMU_F
++#define EMU_T_int EMU_I
++
++EMU_F emu_mma(EMU_H a, EMU_H b, EMU_F c) {
++    uint lane=gl_SubgroupInvocationID;
++    uint ap[8];
++    vec2 bf[8];
++    [[unroll]] for(uint i=0;i<8;i++) {
++        ap[i]=packFloat2x16(f16vec2(a[2*i],a[2*i+1]));
++        bf[i]=vec2(b[2*i],b[2*i+1]);
++    }
++    [[unroll]] for(uint e=0;e<8;e++) {
++        uint row=2*e+lane/16;
++        float s=0.0;
++        [[unroll]] for(uint i=0;i<8;i++) {
++            vec2 av=unpackHalf2x16(subgroupShuffle(ap[i],row));
++            s=fma(av.x,bf[i].x,s);
++            s=fma(av.y,bf[i].y,s);
++        }
++        c[e]+=s;
++    }
++    return c;
++}
++
++// int8 fragments: 16 signed bytes per lane packed in four words (A row or B column).
++EMU_I emu_mma_i8(EMU_Q a, EMU_Q b, EMU_I c) {
++    uint lane=gl_SubgroupInvocationID;
++    [[unroll]] for(uint e=0;e<8;e++) {
++        uint row=2*e+lane/16;
++        int s=c[e];
++        [[unroll]] for(uint i=0;i<4;i++) s+=dotPacked4x8EXT(int(subgroupShuffle(a[i],row)),int(b[i]));
++        c[e]=s;
++    }
++    return c;
++}
++
++// Loads. OFF and STRIDE count elements of the source array, as coopMatLoad does.
++// Packed-half uint array: a row-major A row or a column-major B column is 8 consecutive words.
++#define EMU_LOAD_PACKED(dst,arr,off,stride) { uint emu_at=(off)+(gl_SubgroupInvocationID%16)*(stride); \
++    [[unroll]] for(uint emu_i=0;emu_i<8;emu_i++) { f16vec2 emu_v=unpackFloat2x16(arr[emu_at+emu_i]); \
++        dst[2*emu_i]=emu_v.x; dst[2*emu_i+1]=emu_v.y; } }
++// float16_t array, row-major A or column-major B: 16 consecutive halves.
++#define EMU_LOAD_HALF_LINE(dst,arr,off,stride) { uint emu_at=(off)+(gl_SubgroupInvocationID%16)*(stride); \
++    [[unroll]] for(uint emu_i=0;emu_i<16;emu_i++) dst[emu_i]=arr[emu_at+emu_i]; }
++// float16_t array, row-major B (or column-major A): element k of this lane's line is STRIDE apart.
++#define EMU_LOAD_HALF_CROSS(dst,arr,off,stride) { uint emu_at=(off)+(gl_SubgroupInvocationID%16); \
++    [[unroll]] for(uint emu_i=0;emu_i<16;emu_i++) dst[emu_i]=arr[emu_at+emu_i*(stride)]; }
++// int8 data packed in a uint array: a row-major A row or column-major B column is 4 words.
++#define EMU_LOAD_I8(dst,arr,off,stride) { uint emu_at=(off)+(gl_SubgroupInvocationID%16)*(stride); \
++    [[unroll]] for(uint emu_i=0;emu_i<4;emu_i++) dst[emu_i]=arr[emu_at+emu_i]; }
++// Row-major store of an FP32 accumulator into a float array.
++#define EMU_STORE_F(src,arr,off,stride) { [[unroll]] for(uint emu_e=0;emu_e<8;emu_e++) \
++    arr[(off)+(2*emu_e+gl_SubgroupInvocationID/16)*(stride)+gl_SubgroupInvocationID%16]=src[emu_e]; }
+diff --git a/shaders/prompt_attention.comp b/shaders/prompt_attention.comp
+index 4fd3613..b4b6404 100644
+--- a/shaders/prompt_attention.comp
++++ b/shaders/prompt_attention.comp
+@@ -1,5 +1,14 @@
+ #version 460
++#ifdef NO_COOPMAT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#else
+ #extension GL_KHR_cooperative_matrix : require
++#endif
+ #extension GL_KHR_memory_scope_semantics : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_KHR_shader_subgroup_clustered : require
+@@ -17,6 +26,23 @@ layout(push_constant) uniform Params {
+ shared float16_t query[16*256], probability[16*128];
+ shared float scores[16*128];
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
++#ifdef NO_COOPMAT
++#undef MAT
++#define MAT(T,U) EMU_T_##T
++#define coopMatMulAdd emu_mma
++#define MAT_ZERO_F EMU_F_ZERO
++#define LOAD_A_ROWS(d,a,o,s) EMU_LOAD_HALF_LINE(d,a,o,s)
++#define LOAD_B_COLS(d,a,o,s) EMU_LOAD_HALF_LINE(d,a,o,s)
++#define LOAD_B_ROWS(d,a,o,s) EMU_LOAD_HALF_CROSS(d,a,o,s)
++#define STORE_ROWS(m,a,o,s) EMU_STORE_F(m,a,o,s)
++#include "coopmat_emu.glsl"
++#else
++#define MAT_ZERO_F MAT(float,gl_MatrixUseAccumulator)(0.0)
++#define LOAD_A_ROWS(d,a,o,s) coopMatLoad(d,a,o,s,gl_CooperativeMatrixLayoutRowMajor)
++#define LOAD_B_COLS(d,a,o,s) coopMatLoad(d,a,o,s,gl_CooperativeMatrixLayoutColumnMajor)
++#define LOAD_B_ROWS(d,a,o,s) coopMatLoad(d,a,o,s,gl_CooperativeMatrixLayoutRowMajor)
++#define STORE_ROWS(m,a,o,s) coopMatStore(m,a,o,s,gl_CooperativeMatrixLayoutRowMajor)
++#endif
+ void main() {
+     uint lid=gl_LocalInvocationIndex, nx=gl_NumWorkGroups.x, ny=gl_NumWorkGroups.y;
+     uint linear=(gl_WorkGroupID.z*ny+gl_WorkGroupID.y)*nx+gl_WorkGroupID.x;
+@@ -33,18 +59,18 @@ void main() {
+     uint base=(split*8*p.kvheads+kvhead)*4096;
+     MAT(float,gl_MatrixUseAccumulator) score[4];
+     for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups)
+-        score[c/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
++        score[c/gl_NumSubgroups]=MAT_ZERO_F;
+     for(uint d=0;d<16;d++) {
+         MAT(float16_t,gl_MatrixUseA) a;
+-        coopMatLoad(a,query,d*256,16,gl_CooperativeMatrixLayoutRowMajor);
++        LOAD_A_ROWS(a,query,d*256,16);
+         for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups) {
+             MAT(float16_t,gl_MatrixUseB) b;
+-            coopMatLoad(b,cache16,2*p.k+base+c*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutColumnMajor);
++            LOAD_B_COLS(b,cache16,2*p.k+base+c*p.kvheads*4096+d*256,16);
+             score[c/gl_NumSubgroups]=coopMatMulAdd(a,b,score[c/gl_NumSubgroups]);
+         }
+     }
+     for(uint c=gl_SubgroupID;c<8;c+=gl_NumSubgroups)
+-        coopMatStore(score[c/gl_NumSubgroups],scores,c*256,16,gl_CooperativeMatrixLayoutRowMajor);
++        STORE_ROWS(score[c/gl_NumSubgroups],scores,c*256,16);
+     barrier();
+     uint row=lid/8, lane=lid%8;
+     float mx=-1.0/0.0;
+@@ -66,16 +92,16 @@ void main() {
+     barrier();
+     MAT(float,gl_MatrixUseAccumulator) output_tile[8];
+     for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups)
+-        output_tile[d/gl_NumSubgroups]=MAT(float,gl_MatrixUseAccumulator)(0.0);
++        output_tile[d/gl_NumSubgroups]=MAT_ZERO_F;
+     for(uint c=0;c<8;c++) {
+         MAT(float16_t,gl_MatrixUseA) a;
+-        coopMatLoad(a,probability,c*256,16,gl_CooperativeMatrixLayoutRowMajor);
++        LOAD_A_ROWS(a,probability,c*256,16);
+         for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups) {
+             MAT(float16_t,gl_MatrixUseB) b;
+-            coopMatLoad(b,cache16,2*p.v+base+c*p.kvheads*4096+d*256,16,gl_CooperativeMatrixLayoutRowMajor);
++            LOAD_B_ROWS(b,cache16,2*p.v+base+c*p.kvheads*4096+d*256,16);
+             output_tile[d/gl_NumSubgroups]=coopMatMulAdd(a,b,output_tile[d/gl_NumSubgroups]);
+         }
+     }
+     for(uint d=gl_SubgroupID;d<16;d+=gl_NumSubgroups)
+-        coopMatStore(output_tile[d/gl_NumSubgroups],values,dst+d*16,stride,gl_CooperativeMatrixLayoutRowMajor);
++        STORE_ROWS(output_tile[d/gl_NumSubgroups],values,dst+d*16,stride);
+ }
+diff --git a/shaders/qwen4_dense_wmma.comp b/shaders/qwen4_dense_wmma.comp
+index 9fa00b2..f6395f3 100644
+--- a/shaders/qwen4_dense_wmma.comp
++++ b/shaders/qwen4_dense_wmma.comp
+@@ -2,7 +2,16 @@
+ #ifdef COMPACT_BACKBONE
+ #extension GL_EXT_integer_dot_product : require
+ #endif
++#ifdef NO_COOPMAT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#else
+ #extension GL_KHR_cooperative_matrix : require
++#endif
+ #extension GL_KHR_memory_scope_semantics : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+@@ -23,6 +32,16 @@ layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tab
+ layout(constant_id=0) const uint format=44;
+ #endif
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
++#ifdef NO_COOPMAT
++#undef MAT
++#define MAT(T,U) EMU_T_##T
++#define coopMatMulAdd emu_mma
++#define coopMatLoad(d,a,o,s,l) EMU_LOAD_PACKED(d,a,o,s)
++#define MAT_ZERO_F EMU_F_ZERO
++#include "coopmat_emu.glsl"
++#else
++#define MAT_ZERO_F MAT(float,gl_MatrixUseAccumulator)(0.0)
++#endif
+ shared uint a_tile[TILE*36], b_tile[TILE*36];
+ #include "qwen4_matrix_half.glsl"
+ void main() {
+@@ -34,7 +53,7 @@ void main() {
+ #endif
+     uint blocks=p.cols/32;
+     MAT(float,gl_MatrixUseAccumulator) acc[8];
+-    [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
++    [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT_ZERO_F;
+     for(uint k=0;k<blocks;k+=2) {
+         uint r=tid/2,kb=k+tid%2;
+ #ifdef FUSE_HC
+@@ -66,6 +85,44 @@ void main() {
+             b_tile[at]=b.x; b_tile[at+1]=b.y;
+         }
+         barrier();
++#ifdef NO_COOPMAT
++        // Emulated tiles read A rows straight from shared memory: each row is read once and
++        // multiplied into every B column this lane owns. Same layout as the WMMA path below.
++        [[unroll]] for(uint k16=0;k16<4;k16++) {
++#ifdef FUSE_HC
++            uint bw[4][8];
++            [[unroll]] for(uint s=0;s<4;s++) [[unroll]] for(uint q=0;q<8;q++)
++                bw[s][q]=b_tile[(s*32+(wave%2)*16+lane%16)*36+k16*8+q];
++            [[unroll]] for(uint i=0;i<2;i++) [[unroll]] for(uint e=0;e<8;e++) {
++                uint ar=((wave/2)*32+i*16+2*e+lane/16)*36+k16*8;
++                vec4 s=vec4(0.0);
++                [[unroll]] for(uint q=0;q<8;q++) {
++                    vec2 av=unpackHalf2x16(a_tile[ar+q]);
++                    [[unroll]] for(uint st=0;st<4;st++) {
++                        vec2 bv=unpackHalf2x16(bw[st][q]);
++                        s[st]=fma(av.x,bv.x,fma(av.y,bv.y,s[st]));
++                    }
++                }
++                [[unroll]] for(uint st=0;st<4;st++) acc[st*2+i][e]+=s[st];
++            }
++#else
++            uint bw[2][8];
++            [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint q=0;q<8;q++)
++                bw[j][q]=b_tile[((wave/2)*32+j*16+lane%16)*36+k16*8+q];
++            [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint e=0;e<8;e++) {
++                uint ar=((wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16)*36+k16*8;
++                vec2 s=vec2(0.0);
++                [[unroll]] for(uint q=0;q<8;q++) {
++                    vec2 av=unpackHalf2x16(a_tile[ar+q]);
++                    vec2 b0=unpackHalf2x16(bw[0][q]),b1=unpackHalf2x16(bw[1][q]);
++                    s.x=fma(av.x,b0.x,fma(av.y,b0.y,s.x));
++                    s.y=fma(av.x,b1.x,fma(av.y,b1.y,s.y));
++                }
++                acc[i*2][e]+=s.x; acc[i*2+1][e]+=s.y;
++            }
++#endif
++        }
++#else
+         [[unroll]] for(uint k16=0;k16<4;k16++) {
+ #ifdef FUSE_HC
+             MAT(float16_t,gl_MatrixUseA) a[2];
+@@ -87,6 +144,7 @@ void main() {
+             }
+ #endif
+         }
++#endif
+         barrier();
+     }
+ #ifdef FUSE_HC
+diff --git a/shaders/qwen4_iq4_matrix_prompt.comp b/shaders/qwen4_iq4_matrix_prompt.comp
+index 36915c7..8c082d7 100644
+--- a/shaders/qwen4_iq4_matrix_prompt.comp
++++ b/shaders/qwen4_iq4_matrix_prompt.comp
+@@ -1,5 +1,14 @@
+ #version 460
++#ifdef NO_COOPMAT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#else
+ #extension GL_KHR_cooperative_matrix : require
++#endif
+ #extension GL_KHR_memory_scope_semantics : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+@@ -13,6 +22,16 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
+ #define MATRIX_FORMAT G_IQ4XS
+ #endif
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
++#ifdef NO_COOPMAT
++#undef MAT
++#define MAT(T,U) EMU_T_##T
++#define coopMatMulAdd emu_mma_i8
++#define coopMatLoad(d,a,o,s,l) EMU_LOAD_I8(d,a,o,s)
++#define MAT_ZERO_I EMU_I_ZERO
++#include "coopmat_emu.glsl"
++#else
++#define MAT_ZERO_I MAT(int,gl_MatrixUseAccumulator)(0)
++#endif
+ 
+ // Each workgroup computes 64 output rows by 64 tokens. Stage four adjacent
+ // quantization blocks and their four partners 1,024 columns farther along.
+@@ -46,7 +65,7 @@ void main() {
+             [[unroll]] for(uint part=0;part<2;part++) {
+                 uint stage=sub+part*4;
+                 uint wr=stage*64+(wave/2)*16, xr=stage*64+(wave%2)*32;
+-                MAT(int,gl_MatrixUseAccumulator) left=MAT(int,gl_MatrixUseAccumulator)(0), right=left;
++                MAT(int,gl_MatrixUseAccumulator) left=MAT_ZERO_I, right=left;
+                 [[unroll]] for(uint j=0;j<2;j++) {
+                     MAT(int8_t,gl_MatrixUseA) a;
+                     MAT(int8_t,gl_MatrixUseB) b;
+diff --git a/shaders/qwen4_routed_wmma.comp b/shaders/qwen4_routed_wmma.comp
+index c9d34de..3e332f8 100644
+--- a/shaders/qwen4_routed_wmma.comp
++++ b/shaders/qwen4_routed_wmma.comp
+@@ -1,5 +1,14 @@
+ #version 460
++#ifdef NO_COOPMAT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#else
+ #extension GL_KHR_cooperative_matrix : require
++#endif
+ #extension GL_KHR_memory_scope_semantics : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_KHR_shader_subgroup_clustered : require
+@@ -15,6 +24,16 @@ layout(constant_id=1) const uint second_format=44;
+ layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
+ #include "tile_dot.glsl"
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
++#ifdef NO_COOPMAT
++#undef MAT
++#define MAT(T,U) EMU_T_##T
++#define coopMatMulAdd emu_mma
++#define coopMatLoad(d,a,o,s,l) EMU_LOAD_PACKED(d,a,o,s)
++#define MAT_ZERO_F EMU_F_ZERO
++#include "coopmat_emu.glsl"
++#else
++#define MAT_ZERO_F MAT(float,gl_MatrixUseAccumulator)(0.0)
++#endif
+ shared uint activations[64*36], gate[64*36], up[64*36];
+ shared uint jobs[64];
+ 
+@@ -44,7 +63,7 @@ void main() {
+     uint token=p.slot_input!=0 ? jobs[r] : jobs[r]/p.used;
+     uint panels=(n+15)/16;
+     MAT(float,gl_MatrixUseAccumulator) acc[4],aux[4];
+-    [[unroll]] for(uint i=0;i<4;i++) {acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);aux[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);}
++    [[unroll]] for(uint i=0;i<4;i++) {acc[i]=MAT_ZERO_F;aux[i]=MAT_ZERO_F;}
+     for(uint k=0;k<blocks;k+=2) {
+         uint kb=k+tid%2,block=(row0+r)*blocks+kb,q=p.qx+(token*blocks+kb)*10;
+         QuantBlock a,b;
+@@ -63,6 +82,35 @@ void main() {
+             activations[at]=v.x; activations[at+1]=v.y;
+         }
+         barrier();
++#ifdef NO_COOPMAT
++        [[unroll]] for(uint k16=0;k16<4;k16++) {
++            uint gw[2][8],uw[2][8];
++            [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint q=0;q<8;q++) {
++                uint off=((wave%2)*32+j*16+lane%16)*36+k16*8+q;
++                gw[j][q]=gate[off];
++                uw[j][q]=second_format!=0 ? up[off] : 0u;
++            }
++            [[unroll]] for(uint i=0;i<2;i++) if(wave/2*2+i<panels) {
++                [[unroll]] for(uint e=0;e<8;e++) {
++                    uint ar=(wave/2*32+i*16+2*e+lane/16)*36+k16*8;
++                    vec4 s=vec4(0.0);
++                    [[unroll]] for(uint q=0;q<8;q++) {
++                        vec2 av=unpackHalf2x16(activations[ar+q]);
++                        vec2 g0=unpackHalf2x16(gw[0][q]),g1=unpackHalf2x16(gw[1][q]);
++                        s.x=fma(av.x,g0.x,fma(av.y,g0.y,s.x));
++                        s.y=fma(av.x,g1.x,fma(av.y,g1.y,s.y));
++                        if(second_format!=0) {
++                            vec2 u0=unpackHalf2x16(uw[0][q]),u1=unpackHalf2x16(uw[1][q]);
++                            s.z=fma(av.x,u0.x,fma(av.y,u0.y,s.z));
++                            s.w=fma(av.x,u1.x,fma(av.y,u1.y,s.w));
++                        }
++                    }
++                    acc[i*2][e]+=s.x; acc[i*2+1][e]+=s.y;
++                    aux[i*2][e]+=s.z; aux[i*2+1][e]+=s.w;
++                }
++            }
++        }
++#else
+         [[unroll]] for(uint k16=0;k16<4;k16++) {
+             MAT(float16_t,gl_MatrixUseB) b[2],u[2];
+             [[unroll]] for(uint j=0;j<2;j++) {
+@@ -79,6 +127,7 @@ void main() {
+                 }
+             }
+         }
++#endif
+         barrier();
+     }
+     // Adjacent lanes own adjacent output channels. Each 16-lane group holds
+diff --git a/shaders/qwen4_scores_matrix.comp b/shaders/qwen4_scores_matrix.comp
+index e351c41..677aac5 100644
+--- a/shaders/qwen4_scores_matrix.comp
++++ b/shaders/qwen4_scores_matrix.comp
+@@ -1,5 +1,14 @@
+ #version 460
++#ifdef NO_COOPMAT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#else
+ #extension GL_KHR_cooperative_matrix : require
++#endif
+ #extension GL_KHR_memory_scope_semantics : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+@@ -9,6 +18,15 @@ layout(binding=0,std430) buffer Arena {uint w[];};
+ #include "private_words.glsl"
+ layout(push_constant) uniform Params { uint query,keys,scores,pos,keep,stride,count; } p;
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
++#ifdef NO_COOPMAT
++#undef MAT
++#define MAT(T,U) EMU_T_##T
++#define coopMatMulAdd emu_mma
++#define MAT_ZERO_F EMU_F_ZERO
++#include "coopmat_emu.glsl"
++#else
++#define MAT_ZERO_F MAT(float,gl_MatrixUseAccumulator)(0.0)
++#endif
+ shared float sums[4][16][64];
+ void main() {
+     uint head=gl_SubgroupID,lane=gl_SubgroupInvocationID,col=lane%16,tid=gl_LocalInvocationIndex;
+@@ -19,8 +37,8 @@ void main() {
+     for(uint base=gl_WorkGroupID.x*64;base<end;base+=gl_NumWorkGroups.x*64) {
+         MAT(float,gl_MatrixUseAccumulator) acc[4],correction[4];
+         [[unroll]] for(uint j=0;j<4;j++) {
+-            acc[j]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+-            correction[j]=MAT(float,gl_MatrixUseAccumulator)(0.0);
++            acc[j]=MAT_ZERO_F;
++            correction[j]=MAT_ZERO_F;
+         }
+         for(uint k=0;k<128;k+=16) {
+             MAT(float16_t,gl_MatrixUseA) hi,lo;
+diff --git a/shaders/qwen4_sparse_matrix.comp b/shaders/qwen4_sparse_matrix.comp
+index 646cfd6..ec8b176 100644
+--- a/shaders/qwen4_sparse_matrix.comp
++++ b/shaders/qwen4_sparse_matrix.comp
+@@ -1,5 +1,14 @@
+ #version 460
++#ifdef NO_COOPMAT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_EXT_control_flow_attributes : require
++#else
+ #extension GL_KHR_cooperative_matrix : require
++#endif
+ #extension GL_KHR_memory_scope_semantics : require
+ #extension GL_KHR_shader_subgroup_basic : require
+ #extension GL_KHR_shader_subgroup_clustered : require
+@@ -16,6 +25,17 @@ layout(push_constant) uniform Params { uint q,k,v,scratch,last,selected,splits,h
+ #include "qwen4_kv.glsl"
+ #define MAT(U) coopmat<float16_t,gl_ScopeSubgroup,16,16,U>
+ #define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
++#ifdef NO_COOPMAT
++#undef MAT
++#undef ACC
++#define MAT(U) EMU_H
++#define ACC EMU_F
++#define coopMatMulAdd emu_mma
++#define ACC_ZERO EMU_F_ZERO
++#include "coopmat_emu.glsl"
++#else
++#define ACC_ZERO ACC(0.0)
++#endif
+ 
+ // On gfx11 each half-wave holds the same 16 input rows (A) or columns
+ // (B). A wave owns 64 channels throughout QK, softmax and PV.
+@@ -41,7 +61,7 @@ void main() {
+     if(tid<8) { vmax[tid]=-1.0/0.0; den[tid]=0.0; }
+     barrier();
+     ACC acc[4];
+-    [[unroll]] for(uint j=0;j<4;j++) acc[j]=ACC(0.0);
++    [[unroll]] for(uint j=0;j<4;j++) acc[j]=ACC_ZERO;
+     for(uint start=begin;start<=end;start+=16) {
+         uint valid=min(16,last-start+1),cell=min(col,valid-1);
+         uint pool=w[p.selected+token*p.selection_stride+(start+cell)/4];
+@@ -50,7 +70,7 @@ void main() {
+         vec2 ks=unpackHalf2x16(private_words[p.k+at+64+wave]);
+         vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
+         for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
+-        ACC s=ACC(0.0);
++        ACC s=ACC_ZERO;
+         float first_dot[4];
+         [[unroll]] for(uint k=0;k<4;k++) {
+             MAT(gl_MatrixUseB) b;
+@@ -59,7 +79,7 @@ void main() {
+                 [[unroll]] for(uint i=0;i<4;i++) b[4*j+i]=float16_t(bitfieldExtract(bits,int(i*8),8));
+             }
+             // Scales vary by cache row and by 32-channel block.
+-            if(k%2==0) s=ACC(0.0);
++            if(k%2==0) s=ACC_ZERO;
+             s=coopMatMulAdd(q[k],b,s);
+             if(k%2==1) {
+                 [[unroll]] for(uint e=0;e<4;e++) {
+@@ -96,7 +116,7 @@ void main() {
+                 [[unroll]] for(uint i=0;i<16;i++)
+                     b[i]=float16_t(bitfieldExtract(int(codes[wave][i][group*8+j*4+col/4]),int(col%4)*8,8));
+                 uint tile=group*2+j;
+-                ACC prod=ACC(0.0);
++                ACC prod=ACC_ZERO;
+                 prod=coopMatMulAdd(a,b,prod);
+                 [[unroll]] for(uint e=0;e<4;e++) acc[tile][e]=acc[tile][e]*corr[2*e+lane/16]+prod[e]*down;
+             }
+diff --git a/src/compute.c b/src/compute.c
+index dbe7945..df4e0b1 100644
+--- a/src/compute.c
++++ b/src/compute.c
+@@ -261,11 +261,11 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
+         int cooperative = matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
+         matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+         v12 = (VkPhysicalDeviceVulkan12Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+-            .shaderFloat16 = cooperative, .shaderInt8 = v12.shaderInt8,
++            .shaderFloat16 = v12.shaderFloat16, .shaderInt8 = v12.shaderInt8,
+             .shaderStorageBufferArrayNonUniformIndexing = workspace_bytes != 0,
+             .vulkanMemoryModel = v12.vulkanMemoryModel, .pNext = &matrix};
+         v11 = (VkPhysicalDeviceVulkan11Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+-            .storageBuffer16BitAccess = cooperative, .pNext = &v12};
++            .storageBuffer16BitAccess = v11.storageBuffer16BitAccess, .pNext = &v12};
+         if (!cooperative) v12.pNext = NULL;
+         v13.pNext = &v11;
+         const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+-- 
+2.53.0
+

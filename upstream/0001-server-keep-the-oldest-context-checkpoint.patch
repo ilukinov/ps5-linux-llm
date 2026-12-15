@@ -1,0 +1,44 @@
+From 5b92e4c28e2e091c3653f2e5ededcbba79e40853 Mon Sep 17 00:00:00 2001
+From: ilukinov <12907231+ilukinov@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:35:43 -0700
+Subject: [PATCH] server : keep the oldest context checkpoint when making room
+
+The oldest checkpoint of a slot sits at the first user message, i.e. the end of
+the system/tools prefix that every new conversation of a chat harness shares.
+Evicting it first means a hybrid/recurrent model (e.g. qwen4exp) re-processes
+the whole prefix on each new conversation once a previous one made a few more
+checkpoints. The min-step thinning above already intends to keep it.
+
+Assisted-by: Claude Opus 5.5
+---
+ tools/server/server-context.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7f00b9b3e..e3a9dacc1 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2752,12 +2752,18 @@ private:
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+             // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
++            // keep the oldest checkpoint while there is another one to drop: it sits at the first user message, the end
++            // of the system/tools prefix that a new conversation shares, and a recurrent state cannot be rewound to it
++            auto it = slot.prompt.checkpoints.begin();
++            if (slot.prompt.checkpoints.size() > 1) {
++                ++it;
++            }
++            const auto & cur = **it;
+ 
+             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            slot.prompt.checkpoints.erase(it);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+-- 
+2.53.0
+

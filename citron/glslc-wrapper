@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/glslc -DNO_COOPMAT "$@"

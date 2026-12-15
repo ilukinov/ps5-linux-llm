@@ -1,0 +1,13 @@
+{"label": "base-iq2xxs", "test": "gen", "prompt_n": 48, "pp_tps": 81.1, "gen_n": 768, "tg_tps": 81.9, "draft_n": 738, "draft_acc": 520, "wall_s": 10.0}
+{"label": "base-iq2xxs", "test": "edit", "prompt_n": 1381, "pp_tps": 323.9, "gen_n": 1334, "tg_tps": 131.6, "draft_n": 1398, "draft_acc": 1292, "wall_s": 14.4}
+{"label": "base-iq2xxs", "test": "long", "prompt_n": 26045, "pp_tps": 455.7, "gen_n": 256, "tg_tps": 86.6, "draft_n": 218, "draft_acc": 182, "wall_s": 60.2}
+{"label": "swift-iq2xxs", "test": "gen", "prompt_n": 48, "pp_tps": 36.4, "gen_n": 768, "tg_tps": 72.1, "draft_n": 753, "draft_acc": 516, "wall_s": 12.0}
+{"label": "swift-iq2xxs", "test": "edit", "prompt_n": 1381, "pp_tps": 308.0, "gen_n": 1334, "tg_tps": 122.5, "draft_n": 1398, "draft_acc": 1292, "wall_s": 15.4}
+{"label": "swift-iq2xxs", "test": "long", "prompt_n": 26045, "pp_tps": 443.7, "gen_n": 256, "tg_tps": 88.5, "draft_n": 213, "draft_acc": 183, "wall_s": 61.6}
+{"label": "gsq-iq2s-nomtp", "test": "gen", "prompt_n": 48, "pp_tps": 39.4, "gen_n": 768, "tg_tps": 65.9, "draft_n": null, "draft_acc": null, "wall_s": 12.9}
+{"label": "gsq-iq2s-nomtp", "test": "edit", "prompt_n": 1381, "pp_tps": 347.8, "gen_n": 1334, "tg_tps": 128.8, "draft_n": 1344, "draft_acc": 1237, "wall_s": 14.4}
+{"label": "gsq-iq2s-nomtp", "test": "long", "prompt_n": 26045, "pp_tps": 501.0, "gen_n": 229, "tg_tps": 58.5, "draft_n": null, "draft_acc": null, "wall_s": 56.0}
+{"label": "gsq-iq2s-mtp100k", "test": "gen", "prompt_n": 48, "pp_tps": 45.5, "gen_n": 768, "tg_tps": 82.3, "draft_n": 689, "draft_acc": 537, "wall_s": 10.4}
+{"label": "gsq-iq2s-nomtp-after115k", "test": "gen", "prompt_n": 48, "pp_tps": 112.9, "gen_n": 768, "tg_tps": 65.5, "draft_n": null, "draft_acc": null, "wall_s": 12.3}
+{"label": "gsq-iq2s-nomtp-after115k", "test": "edit", "prompt_n": 1381, "pp_tps": 362.5, "gen_n": 1334, "tg_tps": 129.4, "draft_n": 1344, "draft_acc": 1237, "wall_s": 14.2}
+{"label": "gsq-iq2s-nomtp-after115k", "test": "long", "prompt_n": 26045, "pp_tps": 502.6, "gen_n": 229, "tg_tps": 59.9, "draft_n": null, "draft_acc": null, "wall_s": 55.7}

@@ -1,0 +1,2 @@
+{"target": 48000, "prompt_n": 45666, "pp_tps": 423.2, "gen_n": 512, "tg_tps": 42.3, "draft_n": 777, "draft_accepted": 251, "wall_s": 120.1}
+{"target": 100000, "prompt_n": 95066, "pp_tps": 396.2, "gen_n": 512, "tg_tps": 38.0, "draft_n": 802, "draft_accepted": 260, "wall_s": 253.5}

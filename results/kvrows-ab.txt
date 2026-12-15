@@ -1,0 +1,8 @@
+load_s=35
+kvrows=on
+{"target": 2000, "prompt_n": 1966, "pp_tps": 504.8, "gen_n": 512, "tg_tps": 65.1, "draft_n": null, "draft_accepted": null, "wall_s": 11.8}
+{"target": 48000, "prompt_n": 45666, "pp_tps": 485.5, "gen_n": 512, "tg_tps": 61.2, "draft_n": null, "draft_accepted": null, "wall_s": 102.5}
+load_s=34
+kvrows=off
+{"target": 2000, "prompt_n": 1966, "pp_tps": 542.0, "gen_n": 512, "tg_tps": 67.5, "draft_n": null, "draft_accepted": null, "wall_s": 11.3}
+{"target": 48000, "prompt_n": 45666, "pp_tps": 440.4, "gen_n": 512, "tg_tps": 60.1, "draft_n": null, "draft_accepted": null, "wall_s": 112.3}

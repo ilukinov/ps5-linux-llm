@@ -1,0 +1,210 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+// ggml_internal_top_k_rows (qwen4exp QSA), see ggml_compute_forward_top_k_rows and top-k-mask.cu.
+// OUT_TYPE int: cell lists, else the mask of each row over its list (stored as bits, like top_k_mask).
+// Without GROUPED (n_group == 1): one workgroup per row and chunk of BLOCK_SIZE list entries; a pick's entries go to its
+// rank among the row's picks, so the list is in pick order.
+// With GROUPED (n_group 2..8): one workgroup per group of rows; a byte per pick marks the rows it is live in, then the
+// marked picks are compacted in pick order with a workgroup scan.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv;
+    uint n_group;
+    uint n_res;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;    // entries per pick; 1 when blocks is absent
+    uint n_extra;
+    uint flags;    // bit 0: score, bit 1: blocks
+    uint ninf;     // bits of -inf in OUT_TYPE
+
+    uint ne1; uint ne2;      // rows of top_k
+    uint n_grp1;             // groups per (i2, i3)
+    uint dne1; uint dne2;    // rows of dst
+
+    uint sd1; uint sd2; uint sd3;
+    uint sk1; uint sk2; uint sk3;
+    uint ss1; uint ss2; uint ss3;
+    uint sb1;
+    uint se1; uint se2; uint se3;
+
+    uint k_offset; uint s_offset; uint b_offset; uint e_offset; uint d_offset;
+};
+
+layout(binding = 0, std430) readonly  buffer K { int  data_k[]; };
+layout(binding = 1, std430) readonly  buffer S { uint data_s[]; };
+layout(binding = 2, std430) readonly  buffer B { int  data_b[]; };
+layout(binding = 3, std430) readonly  buffer E { int  data_e[]; };
+layout(binding = 4, std430) writeonly buffer D { OUT_TYPE data_d[]; };
+
+// score > -inf, on the bits so float controls do not matter
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+int cell_of(const uint p, const uint i) {
+    return (flags & 2u) != 0 ? data_b[b_offset + i + p*sb1] : int(p);
+}
+
+int sanitize(const int c) {
+    return c >= 0 && uint(c) < n_kv ? c : -1;
+}
+
+#ifdef OUT_I32
+#define STORE(idx, c, keep) data_d[idx] = (c)
+#else
+#define STORE(idx, c, keep) data_d[idx] = OUT_TYPE((keep) ? 0u : ninf)
+#endif
+
+#ifndef GROUPED
+
+#define MAX_TOP 1024
+shared int picks[MAX_TOP];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ir  = gl_WorkGroupID.x;
+    const uint i1  = ir % dne1;
+    const uint i2  = (ir / dne1) % dne2;
+    const uint i3  = ir / (dne1*dne2);
+
+    const uint k_row = k_offset + i1*sk1 + i2*sk2 + i3*sk3;
+    const uint d_row = d_offset + i1*sd1 + i2*sd2 + i3*sd3;
+
+    for (uint j = tid; j < n_top; j += BLOCK_SIZE) {
+        picks[j] = data_k[k_row + j];
+    }
+    barrier();
+
+    const uint e = gl_WorkGroupID.y*BLOCK_SIZE + tid;
+    if (e >= n_res) {
+        return;
+    }
+
+    int  c = -1;
+    uint d = e;
+    if (e < n_top*n_blk) {
+        const uint k = e / n_blk;
+        const int  p = picks[k];
+        uint r = 0;
+        for (uint j = 0; j < n_top; ++j) {
+            const int q = picks[j];
+            r += (q < p || (q == p && j < k)) ? 1u : 0u;
+        }
+        d = r*n_blk + e % n_blk;
+        bool live = p >= 0 && uint(p) < n_pick;
+        if (live && (flags & 1u) != 0) {
+            live = is_live(data_s[s_offset + uint(p) + i1*ss1 + i2*ss2 + i3*ss3]);
+        }
+        if (live) {
+            c = cell_of(uint(p), e % n_blk);
+        }
+    } else if (e < n_top*n_blk + n_extra) {
+        c = data_e[e_offset + (e - n_top*n_blk) + i1*se1 + i2*se2 + i3*se3];
+    }
+    c = sanitize(c);
+    STORE(d_row + d, c, c >= 0);
+}
+
+#else
+
+// a byte per pick: bit j set when the pick is live in row j of the group (n_group <= 8)
+#define MAX_PICK_WORDS 12288
+shared uint rows_of[MAX_PICK_WORDS];
+shared uint scan[BLOCK_SIZE];
+
+uint rows_at(const uint p) {
+    return (rows_of[p >> 2] >> ((p & 3u)*8u)) & 0xFFu;
+}
+
+void emit(const uint g, const uint i2, const uint i3, const uint e, int c, const uint rows) {
+    c = sanitize(c);
+#ifdef OUT_I32
+    STORE(d_offset + g*sd1 + i2*sd2 + i3*sd3 + e, c, false);
+#else
+    for (uint j = 0; j < n_group; ++j) {
+        STORE(d_offset + (g*n_group + j)*sd1 + i2*sd2 + i3*sd3 + e, c, c >= 0 && ((rows >> j) & 1u) != 0);
+    }
+#endif
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ig  = gl_WorkGroupID.x;
+    const uint g   = ig % n_grp1;
+    const uint i2  = (ig / n_grp1) % ne2;
+    const uint i3  = ig / (n_grp1*ne2);
+
+    const uint n_words = (n_pick + 3) / 4;
+    for (uint w = tid; w < n_words; w += BLOCK_SIZE) {
+        rows_of[w] = 0;
+    }
+    barrier();
+
+    for (uint k = tid; k < n_group*n_top; k += BLOCK_SIZE) {
+        const uint j  = k / n_top;
+        const uint i1 = g*n_group + j;
+        if (i1 >= ne1) {
+            continue;
+        }
+        const int p = data_k[k_offset + (k % n_top) + i1*sk1 + i2*sk2 + i3*sk3];
+        if (p < 0 || uint(p) >= n_pick) {
+            continue;
+        }
+        if ((flags & 1u) != 0 && !is_live(data_s[s_offset + uint(p) + i1*ss1 + i2*ss2 + i3*ss3])) {
+            continue;
+        }
+        atomicOr(rows_of[uint(p) >> 2], (1u << j) << ((uint(p) & 3u)*8u));
+    }
+    barrier();
+
+    // compact the marked picks in pick order, a chunk of BLOCK_SIZE picks at a time
+    uint n_listed = 0;
+    for (uint p0 = 0; p0 < n_pick; p0 += BLOCK_SIZE) {
+        const uint p    = p0 + tid;
+        const uint rows = p < n_pick ? rows_at(p) : 0u;
+        const uint f    = rows != 0 ? 1u : 0u;
+
+        scan[tid] = f;
+        barrier();
+        for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
+            const uint v = tid >= off ? scan[tid - off] : 0u;
+            barrier();
+            scan[tid] += v;
+            barrier();
+        }
+        const uint before = scan[tid] - f;
+        const uint total  = scan[BLOCK_SIZE - 1];
+        barrier();
+
+        if (rows != 0) {
+            const uint e0 = (n_listed + before)*n_blk;
+            for (uint i = 0; i < n_blk; ++i) {
+                emit(g, i2, i3, e0 + i, cell_of(p, i), rows);
+            }
+        }
+        n_listed += total;
+    }
+
+    // each row's own extra cells, then the padding
+    const uint e_extra = n_listed*n_blk;
+    for (uint k = tid; k < n_group*n_extra; k += BLOCK_SIZE) {
+        const uint j  = k / n_extra;
+        const uint i1 = g*n_group + j;
+        const int  c  = i1 < ne1 ? data_e[e_offset + (k % n_extra) + i1*se1 + i2*se2 + i3*se3] : -1;
+        emit(g, i2, i3, e_extra + k, c, 1u << j);
+    }
+    for (uint e = e_extra + n_group*n_extra + tid; e < n_res; e += BLOCK_SIZE) {
+        emit(g, i2, i3, e, -1, 0u);
+    }
+}
+
+#endif

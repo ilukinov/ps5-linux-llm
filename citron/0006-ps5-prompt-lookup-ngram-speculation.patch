@@ -1,0 +1,165 @@
+From 3d43cad68345ffe08a8fef0a1c0d37974fb9fa7d Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Mon, 14 Dec 2026 18:27:06 -0700
+Subject: [PATCH] ps5: prompt-lookup (n-gram) speculation in the server
+ (CITRON_NGRAM=1)
+
+When the last 3+ tokens (default: a 4-token match, CITRON_NGRAM_MIN) occurred
+earlier in the context, propose up to 7 following tokens and check them in one
+verifier pass. Drafts are deterministic, so DFlash2.accept keeps the target
+distribution. No drafter weights; uses the verifier graphs instead of the
+ordinary decode graphs. CITRON_NGRAM_STATS=1 logs acceptance per request.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/citron/ngram.rb        | 89 ++++++++++++++++++++++++++++++++++++++
+ lib/citron/prompt_cache.rb | 11 ++++-
+ 2 files changed, 98 insertions(+), 2 deletions(-)
+ create mode 100644 lib/citron/ngram.rb
+
+diff --git a/lib/citron/ngram.rb b/lib/citron/ngram.rb
+new file mode 100644
+index 0000000..7924cd8
+--- /dev/null
++++ b/lib/citron/ngram.rb
+@@ -0,0 +1,89 @@
++require_relative 'dflash2'
++
++module Citron
++  # Prompt-lookup speculation: when the last KEY tokens occurred earlier in the
++  # context, propose the tokens that followed them and verify them in one pass.
++  # Drafts are deterministic (q = 1 for the drafted token), so DFlash2.accept's
++  # rejection sampler keeps the target distribution exactly.
++  class NGram
++    KEY = 3
++    MAX_DRAFT = 7 # verification widths go up to 8 rows: anchor + 7
++    attr_reader :rounds, :proposed, :accepted
++
++    def initialize(ids, min_match: Integer(ENV.fetch('CITRON_NGRAM_MIN', 4)))
++      @tokens = []
++      @index = {}
++      @min_match = [min_match, KEY].max
++      @rounds = @proposed = @accepted = 0
++      ids.each { |id| push(id) }
++    end
++
++    def push(id)
++      @tokens << id
++      n = @tokens.size
++      # Index the n-gram that ENDS just before the newest token, so a lookup
++      # never finds the current suffix itself.
++      @index[key(n - 1)] = n - 1 if n > KEY
++    end
++
++    # Tokens that followed the most recent earlier occurrence of the suffix,
++    # or [] when the match is shorter than min_match tokens.
++    def propose(limit)
++      n = @tokens.size
++      return [] if n <= KEY || limit < 1
++      at = @index[key(n)] or return []
++      match = KEY
++      match += 1 while match < 64 && at - match - 1 >= 0 && @tokens[at - match - 1] == @tokens[n - match - 1]
++      return [] if match < @min_match
++      @tokens[at, [limit, MAX_DRAFT].min]
++    end
++
++    def self.decode(v, vocab, ngram, anchor, limit, capacity, sampling, rng)
++      emitted = 0
++      emit = lambda do |id|
++        break false if Vocab.eog?(vocab, id)
++        yield id
++        emitted += 1
++        emitted < limit
++      end
++      live = emit.call(anchor)
++      ngram.push(anchor)
++      while live
++        sampling = sampling.after_token(anchor)
++        room = [capacity - v.position - 1, limit - emitted].min
++        draft = ngram.propose(room)
++        if draft.empty?
++          anchor = sampling.sample(v.step(anchor), rng)
++          live = emit.call(anchor)
++          ngram.push(anchor)
++          next
++        end
++        proposals = draft.map { |id| [id, {id => 1.0}] }
++        rows = v.verify([anchor] + draft, minimum_keep: 1)
++        good, anchor, sampling = DFlash2.accept(proposals, rows, sampling, rng)
++        v.commit(1 + good, defer: true)
++        ngram.record(draft.size, good)
++        draft.first(good).each do |id|
++          live = emit.call(id)
++          ngram.push(id)
++          break unless live
++        end
++        next unless live
++        live = emit.call(anchor)
++        ngram.push(anchor)
++      end
++    end
++
++    def record(proposed, accepted)
++      @rounds += 1
++      @proposed += proposed
++      @accepted += accepted
++    end
++
++    def stats = format('ngram %d rounds, %d/%d draft tokens accepted', @rounds, @accepted, @proposed)
++
++    private
++
++    def key(n) = @tokens[n - KEY, KEY]
++  end
++end
+diff --git a/lib/citron/prompt_cache.rb b/lib/citron/prompt_cache.rb
+index 36ca25b..31482e0 100644
+--- a/lib/citron/prompt_cache.rb
++++ b/lib/citron/prompt_cache.rb
+@@ -1,4 +1,5 @@
+ require_relative 'generation'
++require_relative 'ngram'
+ 
+ module Citron
+   # One resident sequence. The token history describes the KV actually written on
+@@ -16,6 +17,8 @@ module Citron
+       @parked = []
+       @checkpoints = {}
+       @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
++      # Prompt-lookup speculation needs the verifier graphs but no drafter.
++      @ngram = !draft && ENV['CITRON_NGRAM'] == '1'
+     end
+ 
+     def close
+@@ -79,6 +82,10 @@ module Citron
+         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
++      elsif @ngram
++        ngram = NGram.new(ids)
++        NGram.decode(@target,@vocab,ngram,token,limit,@capacity,sampling,rng,&emit)
++        warn ngram.stats if ENV['CITRON_NGRAM_STATS']
+       else
+         limit.times do |i|
+           break if Vocab.eog?(@vocab,token)
+@@ -97,7 +104,7 @@ module Citron
+ 
+     def bind(sampling,prompt_tokens)
+       # Record the long-prompt schedules once; the same graphs accept short tails.
+-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
++      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!(@draft || @ngram), looped: @looped)
+       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
+       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
+       return if key == @configuration
+@@ -106,7 +113,7 @@ module Citron
+       @lifetime = Compute::Lifetime.new
+       draft = DraftGraph.new(@draft,8,target:@model) if @draft
+       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
+-                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
++                         taps:draft ? draft.taps : [],batch:batch,ordinary:!(draft || @ngram),looped:@looped,device_features:true,
+                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
+         @target = target
+         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
+-- 
+2.53.0
+

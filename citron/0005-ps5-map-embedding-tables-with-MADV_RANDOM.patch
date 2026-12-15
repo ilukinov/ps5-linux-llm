@@ -1,0 +1,33 @@
+From 9c682bde3ef0f966811f8b3c969ee2a4e47f1ebc Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Mon, 14 Dec 2026 07:52:21 -0700
+Subject: [PATCH] ps5: map embedding tables with MADV_RANDOM
+
+Per-token PLE row gathers from the mmapped shard used the disk read-ahead
+window (64 MiB on a USB SSD), so a short new prompt read 3.5-7 GB and
+stalled 5-10 s. Now 0-5 MB and 0.3-0.5 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/weights.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/weights.c b/src/weights.c
+index 0ffc730..aabe19d 100644
+--- a/src/weights.c
++++ b/src/weights.c
+@@ -21,7 +21,10 @@ void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count)
+ // File-backed embedding rows share the OS page cache with the model loader.
+ void *citron_map_weights(int fd, size_t bytes) {
+     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+-    return base == MAP_FAILED ? NULL : base;
++    if (base == MAP_FAILED) return NULL;
++    // Rows are gathered at random: without this, each fault reads a whole read-ahead window (64 MiB on some USB disks).
++    madvise(base, bytes, MADV_RANDOM);
++    return base;
+ }
+ void citron_unmap_weights(void *base, size_t bytes) { munmap(base, bytes); }
+ 
+-- 
+2.53.0
+
