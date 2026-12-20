@@ -120,3 +120,27 @@ rejection sampler), no drafter weights, 128k context still fits. On by default i
 Pi task suite (12 tasks x 2 rounds): output 97 → 104 tok/s overall (most of the output is new reasoning), 46% of drafted tokens
 accepted, 23/24 tasks passed (the miss is a model error also seen without n-gram). Prompt reading is unchanged within noise
 (494 vs 542 tok/s at 5.5k, 456 vs 424 at 69k).
+
+### Image input in Citron (2026-12-19)
+
+Citron patch `citron/0008`. Citron ships text-only. Its `ps5/vision/citron-vision` (built with `ps5/vision/build.sh`
+against llama.cpp's libmtmd) encodes an image with the Qwen4 mmproj (`unsloth/Qwen4-35B-A3B-GGUF` `mmproj-F16.gguf`,
+0.9 GB) on the GPU. Citron then feeds in the embeddings with Qwen's interleaved M-RoPE positions (t, y, x per image token,
+and text resumes at start + max(nx, ny), as llama.cpp does). Enable it with `CITRON_MMPROJ=` in the profile. It accepts
+OpenAI `image_url` parts with base64 `data:` URLs (Pi works once its model has `"input": ["text","image"]`).
+
+- Text output is bit-identical to before (greedy, 35- and 5.5k-token prompts). Decode stays ~97 tok/s.
+- A 1024-token image: ~7.5 s to encode plus ~2 s prefill. A repeated image skips the encoder (it is cached by digest) and
+  reuses the prompt cache.
+- Images are capped at 1024 tokens (`CITRON_VISION_MAX_TOKENS`). 1536 fails to allocate beside the 128k server, and the
+  default 2116 OOM-killed it.
+- Memory (patch `citron/0009`): the encoder uses a Q8_0 mmproj (611 MB on disk, ~700 MiB peak against ~800 for F16, mean
+  cosine 0.998 to F16), made with `citron/quant_mmproj.py` (gguf-py). It also needs `MemAvailable` ≥ 1100 MiB
+  (`CITRON_VISION_MIN_FREE_MIB`). An OOM kill of the encoder does not reliably save the server: its GPU buffers are kernel
+  memory, so killing it frees them too late, and once the OOM killer went on to kill Citron. If the encoder is refused
+  or fails, the image becomes a text note (`[image not shown: …]`) instead of an HTTP 400, so an agent turn continues.
+- Agent test: Pi plus the SolidCraft MCP designed a phone stand and checked it with `solidcraft-cli snapshot` renders
+  that it opened with `read`. Over 67 tool calls and ~14 minutes, 5 screenshots were encoded during a session past 50k
+  tokens. From the renders it judged that a phone would cover the cable hole in the back plate, so it moved the cable
+  to a notch in the front lip.
+- Not supported: http(s) image URLs, video, and image input with the DFlash2 drafter.

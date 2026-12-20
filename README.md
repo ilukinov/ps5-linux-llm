@@ -4,7 +4,7 @@ A 35B mixture-of-experts model running locally on a jailbroken PlayStation 5 und
 OpenAI-compatible API and used as a coding agent backend ([Pi](https://pi.dev)). Everything here was measured on one
 console: PS5 CFI-1115A, firmware 5.00, Ubuntu 26.04 via ps5-linux-loader v2.5, booted from a Samsung T7 USB SSD.
 
-**Current setup:** [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan) with the six patches in [`citron/`](citron/),
+**Current setup:** [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan) with the nine patches in [`citron/`](citron/),
 model `UD-IQ2_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), 128k context.
 
 | | tok/s |
@@ -14,6 +14,7 @@ model `UD-IQ2_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsl
 | prompt reading | ~430–550 (2.8k–69k tokens) |
 | context | 128k tokens, one GPU arena of ~12.1–12.4 GiB |
 | follow-up turn of an agent session | ~2 s (cached prefix) |
+| image input (1024-token image) | ~7.5 s to encode + ~2 s to read |
 
 For comparison on the same console: PS5LM (the native homebrew app) on FW 5.00 ~30 tok/s; llama.cpp on PS5 Linux 53–68 tok/s
 without speculation, 85 with MTP + n-gram.
@@ -34,6 +35,12 @@ without speculation, 85 with MTP + n-gram.
 7. **N-gram (prompt-lookup) speculation** (patch 6): when the recent tokens occurred earlier in the context, propose up to 7
    following tokens and verify them in one pass. Exact sampling, no drafter model, no extra memory. About 2x on edits,
    no loss on new text; +7% overall in agent tasks.
+8. **Tool calls written as text** (patch 7): the low-bit model sometimes writes a call without the `<tool_call>` token;
+   the server recovers it when the reply ends with that shape and names a known tool, so agent turns do not stop early.
+9. **Image input** (patches 8–9): Citron is text-only. `citron/ps5/vision/citron-vision` (llama.cpp libmtmd) encodes
+   an image with the Qwen4 mmproj on the GPU. Citron feeds in the embeddings with Qwen's interleaved M-RoPE positions,
+   and text output stays bit-identical. A free-memory check and a text fallback keep the encoder from taking the server
+   down on a 16 GB machine.
 
 Tried and not worth it on this hardware: the DFlash2 drafter (−18 to −35% on prose, needs 64k context), GPU governor tweaks,
 RustingStrata (OOM at 128k), HarnessMM. Details and numbers for everything are in [NOTES.md](NOTES.md).
@@ -46,7 +53,9 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
 1. **Kernel command line** (`/boot/efi/cmdline.txt`): append `ttm.pages_limit=3670016`. Keep a backup of the original.
    Optional: boot to `multi-user.target` (no desktop) to free memory.
 2. **Model** into `~/models`: both shards of `UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-0000{1,2}-of-00002.gguf`
-   from unsloth/Qwen4-35B-A3B-GGUF (23.4 GB).
+   from unsloth/Qwen4-35B-A3B-GGUF (23.4 GB). For images, also `mmproj-F16.gguf` from the same repo, converted to Q8_0
+   with `citron/quant_mmproj.py` (needs numpy, pyyaml and llama.cpp's `gguf-py`) and saved as
+   `~/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf`. Delete the `CITRON_MMPROJ` line from the profile to run text-only.
 3. **Citron** at upstream commit `1dae5ce`, with the patches:
    ```sh
    git clone https://github.com/kazuho/citron ~/citron && cd ~/citron
@@ -55,11 +64,14 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
    PATH=$PWD/ps5:$PATH JOBS=4 rake      # the wrapper builds shaders with -DNO_COOPMAT; more jobs can run out of memory
    rake chat_ui
    ```
+   For image input, also build the encoder against a llama.cpp tree built with Vulkan (it links libmtmd):
+   `LLAMA=~/llama.cpp ps5/vision/build.sh`.
    Install Citron's build dependencies first (see its README: Ruby with headers, Rake, CMake, compilers with OpenMP, Vulkan
    headers, `glslc`, the `webrick` gem).
 4. **Service:** copy `ps5/run-llama.sh` to `~/`, `ps5/llama-profile` to `~/bin/`, the `ps5/*.env` profiles to `~/profiles/`,
    `ps5/citron.env` to `~/llama.env`, and `ps5/llama.service` to `/etc/systemd/system/`, then
-   `sudo systemctl enable --now llama.service`. The service needs `SupplementaryGroups=render video`, or it silently runs on the CPU.
+   `sudo systemctl enable --now llama.service`. For image input also install `ps5/llama.service.d-oom.conf` as
+   `/etc/systemd/system/llama.service.d/oom.conf`. The service needs `SupplementaryGroups=render video`, or it silently runs on the CPU.
    The first requests after a start compile shaders; `run-llama.sh` sends warm-up prompts (put any ~5k-token text in
    `~/citron-warmup.txt` to warm up the long-prompt shaders too).
 5. **Client:** any OpenAI-compatible client at `http://ps5.local:8081/v1`, model id `qwen4-35b-a3b` (any id is accepted).
@@ -69,7 +81,7 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
      "compat": {"thinkingFormat": "chat-template", "maxTokensField": "max_tokens", "supportsDeveloperRole": false,
        "chatTemplateKwargs": {"enable_thinking": {"$var": "thinking.enabled"},
                               "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": true}}},
-     "models": [{"id": "qwen4-35b-a3b", "reasoning": true, "input": ["text"], "contextWindow": 131072, "maxTokens": 32768}]}}}
+     "models": [{"id": "qwen4-35b-a3b", "reasoning": true, "input": ["text", "image"], "contextWindow": 131072, "maxTokens": 32768}]}}}
    ```
 
 **Security:** the server has no authentication and listens on all interfaces. Keep it on a trusted LAN.
@@ -85,13 +97,15 @@ the llama.cpp fixes).
 - Citron rebuilds its GPU graph (~25 s) when top-k or the penalties change between requests; the profile pins
   `--presence-penalty 0`.
 - Prompt reading is limited by the emulated matrix math (no WMMA on RDNA2).
+- Images: base64 `data:` URLs only, capped at 1024 tokens. An image is encoded only when at least 1100 MiB is free;
+  otherwise the model gets the note `[image not shown: ...]` in place of the image. No video.
 
 ## Layout
 
 | path | what |
 |---|---|
-| `citron/` | Citron patches 0001–0006, `glslc-wrapper`, server benchmark scripts |
-| `ps5/` | systemd service, `run-llama.sh`, profiles, `llama-profile` |
+| `citron/` | Citron patches 0001–0009, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
+| `ps5/` | systemd service and OOM drop-in, `run-llama.sh`, profiles, `llama-profile` |
 | `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`) and a restart helper |
 | `results/`, `logs/` | raw benchmark data |
 | `upstream/` | llama.cpp fix and benchmark comments posted upstream |

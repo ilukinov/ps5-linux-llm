@@ -1,0 +1,56 @@
+From e27071c815e18fd95eb5048752dff305deb22fe6 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sat, 19 Dec 2026 18:45:56 -0700
+Subject: [PATCH] ps5: vision memory guard and text fallback
+
+Refuse to start the encoder below CITRON_VISION_MIN_FREE_MIB (1100) of MemAvailable: its GPU
+buffers are kernel memory, so an OOM kill of the encoder does not free them in time and the
+OOM killer went on to kill the server. A failed or refused image becomes a short text note
+instead of a 400, so an agent turn continues without the picture.
+
+Assisted-by: Claude Opus 5.5
+---
+ lib/citron/vision.rb | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/lib/citron/vision.rb b/lib/citron/vision.rb
+index b93a03b..49f40a8 100644
+--- a/lib/citron/vision.rb
++++ b/lib/citron/vision.rb
+@@ -29,7 +29,13 @@ module Citron
+         parts.each_with_index.flat_map do |s, i|
+           ids = s.empty? ? [] : Vocab.tokens(vocab, s)
+           next ids if i == images.size
+-          img = encode(images[i])
++          begin
++            img = encode(images[i])
++          rescue ArgumentError, RuntimeError => e
++            # an agent turn should go on without the picture rather than fail as a whole
++            warn "citron: image left out: #{e.message}"
++            next ids + Vocab.tokens(vocab, "[image not shown: #{e.message}]")
++          end
+           ids + img.before + (img.base...img.base+img.n).to_a + img.after
+         end
+       end
+@@ -127,7 +133,18 @@ module Citron
+         end
+       end
+ 
++      # The encoder's GPU buffers are kernel memory: killing it under OOM does not free them in time and the
++      # OOM killer then takes the server too (seen 2026-12-19). Refuse up front unless there is room.
++      def check_memory
++        need = Integer(ENV.fetch('CITRON_VISION_MIN_FREE_MIB', 1100))
++        free = File.read('/proc/meminfo')[/^MemAvailable:\s+(\d+)/, 1].to_i / 1024
++        return if free >= need
++        raise ArgumentError, "not enough free memory to encode an image (#{free} MiB available, #{need} MiB needed); " \
++                             'start a new conversation or retry when the server is idle'
++      end
++
+       def run_encoder(bytes)
++        check_memory
+         bin = ENV.fetch('CITRON_VISION_BIN') { File.expand_path('../../ps5/vision/citron-vision', __dir__) }
+         Dir.mktmpdir('citron-vision') do |dir|
+           input, output = File.join(dir, 'image'), File.join(dir, 'out')
+-- 
+2.53.0
+

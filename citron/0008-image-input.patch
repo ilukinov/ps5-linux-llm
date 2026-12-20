@@ -1,0 +1,741 @@
+From f243df2321baf22eb9da83e9141eb78cdcba7cc7 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sat, 19 Dec 2026 13:50:14 -0700
+Subject: [PATCH] ps5: image input (Qwen4 mmproj via libmtmd, M-RoPE positions)
+
+citron-vision encodes an image (llama.cpp libmtmd, GPU, capped at 1024 tokens,
+oom_score_adj 1000). Image tokens get synthetic ids per image digest so the prompt
+cache tells images apart; the embedding writer swaps in the vision rows (PLE hashes
+them as the image token) and every forward writes 8-word rope entries per token:
+own (t,y,x) and the first pool member's (t,y,x). rope_norm and the pooled index
+keys read them (interleaved sections: pair%3). Text output is bit-identical.
+Enable with CITRON_MMPROJ=/path/to/mmproj.gguf.
+
+Assisted-by: Claude Opus 5.5
+---
+ lib/citron/chat.rb             |  23 ++++-
+ lib/citron/generation.rb       |   4 +
+ lib/citron/graph.rb            |   5 +-
+ lib/citron/ngram.rb            |   2 +-
+ lib/citron/qwen4.rb            |  24 ++++--
+ lib/citron/qwen4_verifier.rb   |  20 ++++-
+ lib/citron/server.rb           |   9 +-
+ lib/citron/vision.rb           | 153 +++++++++++++++++++++++++++++++++
+ ps5/vision/.gitignore          |   1 +
+ ps5/vision/build.sh            |   5 ++
+ ps5/vision/citron-vision.cpp   |  86 ++++++++++++++++++
+ ps5/vision/rope_test.rb        |  19 ++++
+ shaders/decode.comp            |   9 +-
+ shaders/qwen4_ops.glsl         |   4 +-
+ shaders/qwen4_pool.glsl        |   4 +-
+ shaders/qwen4_pool_prompt.comp |   4 +-
+ 16 files changed, 349 insertions(+), 23 deletions(-)
+ create mode 100644 lib/citron/vision.rb
+ create mode 100644 ps5/vision/.gitignore
+ create mode 100755 ps5/vision/build.sh
+ create mode 100644 ps5/vision/citron-vision.cpp
+ create mode 100644 ps5/vision/rope_test.rb
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index fa06060..d80bdcd 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -5,13 +5,15 @@ require_relative 'sampling'
+ module Citron
+   # Text turns and function calls in the Qwen4 GGUF chat template.
+   class Chat
+-    attr_reader :tools
++    attr_reader :tools, :images, :marker
+ 
+     def initialize(messages, tools, choice)
+       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
+       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
+       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
+       @messages = messages
++      @images = []
++      @marker = "<|citron-image-#{SecureRandom.hex(8)}|>"
+       @tools = choice == 'none' ? [] : tools
+       @schemas = @tools.to_h do |tool|
+         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
+@@ -37,8 +39,12 @@ module Citron
+         content = msg['content']
+         if content.is_a?(Array)
+           content = content.map do |part|
+-            raise ArgumentError, 'expected a text content part' unless part.is_a?(Hash) && part['type'] == 'text'
+-            checked(part['text'])
++            raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash)
++            case part['type']
++            when 'text' then checked(part['text'])
++            when 'image_url', 'image' then image(part)
++            else raise ArgumentError, "unsupported content part type #{part['type'].inspect}"
++            end
+           end.join
+         end
+         content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
+@@ -90,6 +96,17 @@ module Citron
+ 
+     private
+ 
++    # OpenAI image_url parts with data: URLs (the server has no network fetch).
++    def image(part)
++      url = part['image_url'] || part['image']
++      url = url['url'] if url.is_a?(Hash)
++      raise ArgumentError, 'expected an image URL' unless url.is_a?(String)
++      m = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url)
++      raise ArgumentError, 'only base64 data: image URLs are supported' unless m
++      @images << m[1].unpack1('m')
++      @marker
++    end
++
+     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
+ 
+     def checked(text)
+diff --git a/lib/citron/generation.rb b/lib/citron/generation.rb
+index 143e261..f3f68ff 100644
+--- a/lib/citron/generation.rb
++++ b/lib/citron/generation.rb
+@@ -108,8 +108,10 @@ module Citron
+           while width > 1 && pos+width < ids.size
+             embedding.write_inputs(active,ids.slice(pos,width))
+             positions = (pos...pos+width).to_a.pack('L<*')
++            ropes, = Vision.rope([pos,pos,0,(0...pos).last(3).map { |q| [q,q,q] }],ids.slice(pos,width)) # CLI prompts are text
+             active[0...-1].each do |g,_,arena|
+               arena[g.position*4,positions.bytesize] = positions
++              arena[g.rope*4,ropes.bytesize] = ropes
+             end
+             Compute.check(Compute.run_chain(chain,active.size-1,mode))
+             collect_gpu_times(active[0...-1], :prompt_times, full_times) if full_times && mode == 1
+@@ -129,8 +131,10 @@ module Citron
+           prefill_seconds = clock-prompt_start if pos == ids.size-1
+           embedding.write_inputs(active,[id])
+           position = [pos].pack('L<')
++          ropes, = Vision.rope([pos,pos,0,(0...pos).last(3).map { |q| [q,q,q] }],[id])
+           active.each do |g,_,arena|
+             arena[g.position*4,4] = position
++            arena[g.rope*4,ropes.bytesize] = ropes
+           end
+           pos += 1
+           graphs.last.write_langfix_phase(active.last.last,phase,[id]) if phase && pos >= ids.size
+diff --git a/lib/citron/graph.rb b/lib/citron/graph.rb
+index 02dda8e..f0afa01 100644
+--- a/lib/citron/graph.rb
++++ b/lib/citron/graph.rb
+@@ -6,7 +6,7 @@ module Citron
+   # Single-sequence text decode. Each instance records a consecutive group of layers.
+   class Graph
+     KERNELS = %w[decode attention_tile prepare].freeze
+-    attr_reader :input, :output, :position, :checkpoints, :ctx
++    attr_reader :input, :output, :position, :rope, :checkpoints, :ctx
+     attr_writer :storage_bytes
+     protected attr_reader :weights
+ 
+@@ -34,6 +34,7 @@ module Citron
+       @eps = bits(meta('attention.layer_norm_rms_epsilon'))
+       @capacity = capacity
+       @position = alloc(1)
++      @rope = alloc(8)
+       @input = alloc(input_width)
+       @output = layers.reduce(@input) { |x, layer| build_layer(x, layer) }
+       @output_size = input_width
+@@ -368,7 +369,7 @@ module Citron
+       qrot, krot = [[qg, 2*dim, heads, 'q'], [k, dim, kvheads, 'k']].map do |vec, stride, n, name|
+         y = alloc(dim * n)
+         record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, stride, dim,
+-               meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
++               meta('rope.dimension_count'), @rope, @eps, bits(meta('rope.freq_base')))
+         y
+       end
+       blocks = kvheads * dim / 32
+diff --git a/lib/citron/ngram.rb b/lib/citron/ngram.rb
+index 7924cd8..0fb8b4c 100644
+--- a/lib/citron/ngram.rb
++++ b/lib/citron/ngram.rb
+@@ -35,7 +35,7 @@ module Citron
+       match = KEY
+       match += 1 while match < 64 && at - match - 1 >= 0 && @tokens[at - match - 1] == @tokens[n - match - 1]
+       return [] if match < @min_match
+-      @tokens[at, [limit, MAX_DRAFT].min]
++      @tokens[at, [limit, MAX_DRAFT].min].take_while { |id| !Vision.image?(id) }
+     end
+ 
+     def self.decode(v, vocab, ngram, anchor, limit, capacity, sampling, rng)
+diff --git a/lib/citron/qwen4.rb b/lib/citron/qwen4.rb
+index b14aeed..6b9c27f 100644
+--- a/lib/citron/qwen4.rb
++++ b/lib/citron/qwen4.rb
+@@ -1,6 +1,7 @@
+ require_relative 'graph'
+ require_relative 'sampling'
+ require_relative 'langfix'
++require_relative 'vision'
+ 
+ module Citron
+   # Single-sequence Qwen4 trunk. Groups exchange four residual streams on device.
+@@ -150,12 +151,14 @@ module Citron
+     def streams = meta('hyper_connection.count')
+     def input_width = @emb * streams
+     def extra_inputs
+-      inputs = @ple_input ? [[@ple_input,@emb]] : []
++      inputs = [[@rope,8]]
++      inputs << [@ple_input,@emb] if @ple_input
+       inputs << [@penalty_input,Sampling::HISTORY] if @penalty_input
+       inputs << [@reasoning_input,1] if @reasoning_input
+       inputs
+     end
+     def relocate_extra_inputs(resolve)
++      @rope = resolve.call(@rope)
+       @ple_input = resolve.call(@ple_input) if @ple_input
+       @penalty_input = resolve.call(@penalty_input) if @penalty_input
+       @reasoning_input = resolve.call(@reasoning_input) if @reasoning_input
+@@ -220,8 +223,8 @@ module Citron
+     QWEN4_FIELDS = {
+       8=>[1,2,3], 21=>[1,3], 22=>[1,2,3], 23=>[1,2,3,4], 24=>[1,2,3],
+       25=>[2,3], 26=>[1,2,3,4,7], 27=>[1,2,3,4], 28=>[1,2,3,6],
+-      29=>[1,4], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
+-      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,13]
++      29=>[1,4,10], 30=>[1,3,4], 31=>[1,2,3,4], 32=>[1,2], 33=>[1,2,3,7], 34=>[1,7,8], 36=>[1,2], 41=>[1,3], 42=>[1,2],
++      43=>[1,3,4], 44=>[1,3,4], 45=>[1,4,13,10]
+     }.freeze
+     def token_fields(op) = QWEN4_FIELDS.fetch(op) { super }
+     def serial_op?(op) = op == 28 || op == 29 || op == 34 || super
+@@ -335,7 +338,7 @@ module Citron
+         return
+       end
+       if kernel.zero? && args.first == 29 && args[13].zero? && first.zero? && count >= 32 && count % 4 == 0
+-        params = args[1,8]+[count]
++        params = args[1,8]+[count,args[10]]
+         @prompt_dispatches << [prompt_kernel('qwen4_pool_prompt'),params.pack('L*').ljust(64,"\0"),count/4,1]
+         return
+       end
+@@ -731,12 +734,12 @@ module Citron
+       k = matrix('indexer.k_proj', x)
+       query = alloc(width*heads)
+       record(0, heads, 5, q, weight('indexer.q_norm.weight').first, query, width, width,
+-             meta('rope.dimension_count'), @position, @eps, bits(meta('rope.freq_base')))
++             meta('rope.dimension_count'), @rope, @eps, bits(meta('rope.freq_base')))
+       pooled = reserve(blocks*width/2)
+       @kv_layout << [pooled,width/2,pool]
+       ring = state(pool*width)
+       record(0, 1, 29, k, ring, pooled, @position, weight('indexer.k_norm.weight').first,
+-             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')))
++             @eps, meta('rope.dimension_count'), bits(meta('rope.freq_base')), 0, @rope)
+       key_op = @dispatches.last
+       # Verification rows build their rings in parallel (op 45).
+       row_unit(key_op, key_op) do |stride, rows|
+@@ -1096,6 +1099,7 @@ module Citron
+       @heads = @sizes.size
+       @multipliers,@offsets,@sizes = @multipliers.pack('Q*'),@offsets.pack('L*'),@sizes.pack('L*')
+       @history = Array.new(depth, @eos)
++      @image_token = model.metadata.fetch('qwen4exp.ple.image_token_id', @eos)
+       @main = Weights::MappedRows.new(model.path,@embedding)
+       @shard = Weights::MappedRows.new(shard_path,@table)
+     rescue StandardError
+@@ -1122,9 +1126,16 @@ module Citron
+       active.each do |g,_,dst|
+         @shard.gather_packed(rows,prefetch:prefetch) { |bytes| dst.pointer(g.ple_input*4,bytes) } if g.ple_input
+       end
++      ids.each_with_index do |id,i|
++        next unless Vision.image?(id)
++        row = Vision.row(id)
++        raise 'vision embedding width differs from the model' unless row.bytesize == @embedding.dims.first*4
++        arena[(graph.input+i*@embedding.dims.first*@copies)*4,row.bytesize*@copies] = row*@copies
++      end
+     end
+ 
+     def ple_rows(ids)
++      ids = ids.map { |id| Vision.image?(id) ? @image_token : id }
+       raise RangeError, 'invalid token ID' unless ids.all? { |id| id.between?(0,@embedding.dims.last-1) }
+       packed = ids.pack('L*')
+       history = @history.pack('L*')
+@@ -1136,6 +1147,7 @@ module Citron
+     private :ple_rows
+ 
+     def advance_history(id)
++      id = @image_token if Vision.image?(id)
+       @history.unshift(id).pop
+       @history.fill(@eos) if id == @eos
+     end
+diff --git a/lib/citron/qwen4_verifier.rb b/lib/citron/qwen4_verifier.rb
+index 62eee3f..02337dc 100644
+--- a/lib/citron/qwen4_verifier.rb
++++ b/lib/citron/qwen4_verifier.rb
+@@ -268,6 +268,7 @@ module Citron
+       @tokens = [] if track
+       @initial_history = embedding.checkpoint if track
+       @position = 0
++      @rope_state = Vision.initial_state
+       @penalty_history = [] if sampling&.penalties?
+     end
+ 
+@@ -302,6 +303,7 @@ module Citron
+       Compute.check(Compute.run_chain(@chain,@active.size-1,Compute::LOAD_STATE))
+       @tokens.slice!(position..)
+       @position = position
++      @rope_state = nil
+       @embedding.restore(history || @initial_history)
+       @penalty_history = @tokens.last(Sampling::HISTORY) if @penalty_history
+       @pending = @deferred_restore = nil
+@@ -386,7 +388,8 @@ module Citron
+       @penalty_history = (@penalty_history + ids.first(count)).last(Sampling::HISTORY) if @penalty_history
+       count.times { |i| @langfix_phase.consume(ids[i]) } if @langfix_phase
+       @tokens&.concat(ids.first(count))
+-      @pending = nil
++      @rope_state = count.zero? ? @rope_pending.first : @rope_pending.last[count-1]
++      @pending = @rope_pending = nil
+     end
+ 
+     def step(id)
+@@ -403,6 +406,13 @@ module Citron
+ 
+     private
+ 
++    # The rope state at @position, rebuilt from the token history after a rewind.
++    def rope_state
++      return @rope_state if @rope_state && @rope_state.first == @position
++      raise 'untracked token history' unless @tokens || @position.zero?
++      @rope_state = Vision.scan(Vision.initial_state,@tokens ? @tokens.first(@position) : [])
++    end
++
+     def run(mode,head,checkpoint:false)
+       Compute.check(Compute.run_target(@chain,@active.size,head ? 1 : 0,mode,@deferred_restore || -1,checkpoint ? 1 : 0))
+       @deferred_restore = nil
+@@ -412,9 +422,17 @@ module Citron
+       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
+       @embedding.write_inputs(@active,ids)
+       positions = (@position...@position+ids.size).to_a.pack('L<*')
++      state = rope_state
++      ropes, states = Vision.rope(state,ids)
+       @active.each do |g,_,arena|
+         next if !head && g==@active.last.first
+         arena[g.position*4,positions.bytesize] = positions
++        arena[g.rope*4,ropes.bytesize] = ropes
++      end
++      if @pending
++        @rope_pending = [state,states]
++      else
++        @rope_state = states.last
+       end
+       if @penalty_history
+         if head
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index 07e0c1c..bdcef1f 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -96,6 +96,7 @@ module Citron
+       @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+       @draft, @gpu_index = draft, gpu_index
+       @vocab = Vocab.open(path)
++      Vision.model_path = path
+       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
+       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+@@ -154,7 +155,7 @@ module Citron
+ 
+     def properties
+       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+-       modalities: {vision: false, audio: false, video: false},
++       modalities: {vision: Vision.available?, audio: false, video: false},
+        chat_template: @model.metadata['tokenizer.chat_template'],
+        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
+        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
+@@ -199,7 +200,11 @@ module Citron
+       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
+       text = chat ? conversation.prompt(sampling) : data['prompt']
+       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+-      ids = Vocab.tokens(@vocab, text)
++      ids = if chat && !conversation.images.empty?
++              Vision.tokens(@vocab, text, conversation.marker, conversation.images)
++            else
++              Vocab.tokens(@vocab, text)
++            end
+       # Single-user servers (CITRON_SHARED_CACHE): pin a checkpoint at the end of the leading system message so a new
+       # conversation with the same system prompt and tools resumes from it instead of prefilling it again.
+       @prefix_mark = 0
+diff --git a/lib/citron/vision.rb b/lib/citron/vision.rb
+new file mode 100644
+index 0000000..b93a03b
+--- /dev/null
++++ b/lib/citron/vision.rb
+@@ -0,0 +1,153 @@
++require 'digest'
++require 'open3'
++require 'tmpdir'
++
++module Citron
++  # Image input for Qwen4. ps5/vision/citron-vision (llama.cpp libmtmd) encodes an image into
++  # embeddings and M-RoPE (t, y, x) offsets. Each image token gets a synthetic id at BASE and up,
++  # stable per image digest, so the prompt cache tells images apart; the embedding writer swaps
++  # those rows for the vision embeddings and the verifier writes their rope positions.
++  module Vision
++    BASE = 1 << 30
++    Image = Struct.new(:digest, :base, :n, :n_pos, :rel, :embd, :before, :after)
++    @images = []      # by base, ascending; metadata is kept, embeddings are evicted
++    @by_digest = {}
++    @next = BASE
++    @lock = Mutex.new
++    @mmproj = ENV['CITRON_MMPROJ']
++    @budget = Integer(ENV.fetch('CITRON_VISION_CACHE_MIB', 64)) * 1024**2
++
++    class << self
++      attr_accessor :model_path
++      def available? = !!(@mmproj && File.file?(@mmproj))
++      def image?(id) = id >= BASE
++
++      # Prompt ids for text with marker where each image goes (vision_start, image tokens, vision_end).
++      def tokens(vocab, text, marker, images)
++        parts = text.split(marker, -1)
++        raise ArgumentError, 'image marker mismatch' unless parts.size == images.size + 1
++        parts.each_with_index.flat_map do |s, i|
++          ids = s.empty? ? [] : Vocab.tokens(vocab, s)
++          next ids if i == images.size
++          img = encode(images[i])
++          ids + img.before + (img.base...img.base+img.n).to_a + img.after
++        end
++      end
++
++      def encode(bytes)
++        raise ArgumentError, 'image input needs CITRON_MMPROJ (the Qwen4 mmproj GGUF)' unless available?
++        digest = Digest::SHA256.digest(bytes)
++        @lock.synchronize do
++          img = @by_digest[digest]
++          return touch(img) if img&.embd
++          n, n_pos, rel, embd, before, after = run_encoder(bytes)
++          raise "image changed size on re-encode" if img && img.n != n
++          unless img
++            img = Image.new(digest, @next, n, n_pos, rel, nil, before, after)
++            @next += n
++            @images << img
++            @by_digest[digest] = img
++          end
++          img.embd = embd
++          touch(img)
++          evict
++          img
++        end
++      end
++
++      # [image, token index] for a synthetic id
++      def lookup(id)
++        img = @images.bsearch { |m| m.base + m.n > id }
++        raise RangeError, "unknown image token #{id}" unless img && id >= img.base
++        [img, id - img.base]
++      end
++
++      # One embedding row (float32) for a synthetic id.
++      def row(id)
++        img, k = lookup(id)
++        raise 'image embedding was evicted' unless img.embd
++        width = img.embd.bytesize / img.n
++        img.embd.byteslice(k*width, width)
++      end
++
++      # Rope state after a token history: [slot, next text position, current image start, last 3 triples].
++      def initial_state = [0, 0, 0, []]
++
++      def scan(state, ids)
++        slot, p, start, recent = state
++        recent = recent.dup
++        ids.each do |id|
++          triple, p, start = step(id, p, start)
++          recent << triple
++          recent.shift if recent.size > 3
++          slot += 1
++        end
++        [slot, p, start, recent]
++      end
++
++      # Rope words for ids (8 per token: own t,y,x,0 then the first pool member's t,y,x,0)
++      # and the state after each id.
++      def rope(state, ids)
++        slot, p, start, recent = state
++        recent = recent.dup
++        words = []
++        states = []
++        ids.each do |id|
++          triple, p, start = step(id, p, start)
++          recent << triple
++          first = recent[-1 - slot%4]
++          words.push(*triple, 0, *first, 0)
++          recent.shift if recent.size > 3
++          slot += 1
++          states << [slot, p, start, recent.dup]
++        end
++        [words.pack('L<*'), states]
++      end
++
++      private
++
++      def step(id, p, start)
++        return [[p,p,p], p+1, start] unless id >= BASE
++        img, k = lookup(id)
++        start = p if k.zero?
++        t, y, x = img.rel[3*k, 3]
++        p = start + img.n_pos if k == img.n - 1
++        [[start+t, start+y, start+x], p, start]
++      end
++
++      def touch(img)
++        (@recent ||= []).delete(img)
++        @recent << img
++        img
++      end
++
++      def evict
++        while @recent.sum { |m| m.embd&.bytesize.to_i } > @budget && @recent.size > 1
++          @recent.shift.embd = nil
++        end
++      end
++
++      def run_encoder(bytes)
++        bin = ENV.fetch('CITRON_VISION_BIN') { File.expand_path('../../ps5/vision/citron-vision', __dir__) }
++        Dir.mktmpdir('citron-vision') do |dir|
++          input, output = File.join(dir, 'image'), File.join(dir, 'out')
++          File.binwrite(input, bytes)
++          # 1024 tokens fits beside the 128k server on the PS5 (1536 fails to allocate, 2116 OOM-killed the server)
++          log, status = Open3.capture2e(bin, @mmproj, model_path, input, output, ENV.fetch('CITRON_VISION_DEVICE', 'gpu'),
++                                        ENV.fetch('CITRON_VISION_MAX_TOKENS', '1024'))
++          raise ArgumentError, "image encoding failed: #{log.lines.grep(/citron-vision|error/i).last(2).join.strip}" unless status.success?
++          data = File.binread(output)
++          n, n_embd, n_pos, nb, na = data.unpack('l<5')
++          at = 20
++          before = data.unpack("l<#{nb}", offset: at); at += 4*nb
++          after = data.unpack("l<#{na}", offset: at); at += 4*na
++          rel = data.unpack("l<#{3*n}", offset: at); at += 12*n
++          embd = data.byteslice(at, 4*n*n_embd)
++          raise 'short vision output' unless embd.bytesize == 4*n*n_embd
++          warn "citron: encoded an image into #{n} tokens (#{n_pos} positions)"
++          [n, n_pos, rel, embd, before, after]
++        end
++      end
++    end
++  end
++end
+diff --git a/ps5/vision/.gitignore b/ps5/vision/.gitignore
+new file mode 100644
+index 0000000..9cf4f10
+--- /dev/null
++++ b/ps5/vision/.gitignore
+@@ -0,0 +1 @@
++citron-vision
+diff --git a/ps5/vision/build.sh b/ps5/vision/build.sh
+new file mode 100755
+index 0000000..dc4615e
+--- /dev/null
++++ b/ps5/vision/build.sh
+@@ -0,0 +1,5 @@
++#!/bin/sh
++# Build the Qwen4 image encoder against the llama.cpp tree (libmtmd) at $LLAMA (default ~/llama.cpp).
++L=${LLAMA:-$HOME/llama.cpp}
++cd "$(dirname "$0")" && g++ -O2 -std=c++17 citron-vision.cpp -I$L/include -I$L/ggml/include -I$L/tools/mtmd \
++  -L$L/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$L/build/bin -o citron-vision
+diff --git a/ps5/vision/citron-vision.cpp b/ps5/vision/citron-vision.cpp
+new file mode 100644
+index 0000000..f38b08d
+--- /dev/null
++++ b/ps5/vision/citron-vision.cpp
+@@ -0,0 +1,86 @@
++// Encode one image with the Qwen4 vision tower (llama.cpp libmtmd) for Citron.
++// usage: citron-vision MMPROJ TEXT_MODEL_GGUF IMAGE OUT [gpu|cpu] [MAX_IMAGE_TOKENS]
++// OUT: int32 n_tokens, n_embd, n_pos, n_before, n_after; int32 before[n_before], after[n_after]
++//      (text tokens mtmd puts around the image); int32 (t,y,x) per token relative to the image start;
++//      float32 embeddings [n_tokens][n_embd].
++#include "llama.h"
++#include "mtmd.h"
++#include "mtmd-helper.h"
++#include "gguf.h"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++static int fail(const char * msg) { fprintf(stderr, "citron-vision: %s\n", msg); return 1; }
++
++int main(int argc, char ** argv) {
++    if (argc < 5) return fail("usage: citron-vision MMPROJ TEXT_MODEL IMAGE OUT [gpu|cpu]");
++    // shares RAM with the LLM server: if memory runs out, the kernel must kill this process, not the server
++    if (FILE * adj = fopen("/proc/self/oom_score_adj", "w")) { fputs("1000", adj); fclose(adj); }
++    bool gpu = argc < 6 || strcmp(argv[5], "cpu") != 0;
++    llama_backend_init();
++    llama_model_params mp = llama_model_default_params();
++    mp.vocab_only = true; // mtmd needs the vocab and n_embd, not the weights
++    llama_model * model = llama_model_load_from_file(argv[2], mp);
++    if (!model) return fail("cannot load the text model vocab");
++    mtmd_context_params cp = mtmd_context_params_default();
++    cp.use_gpu = gpu;
++    cp.warmup = false;
++    cp.print_timings = true;
++    // the compute buffer is sized for the largest image, so the cap bounds memory next to the LLM
++    if (argc > 6) cp.image_max_tokens = atoi(argv[6]);
++    mtmd_context * ctx = mtmd_init_from_file(argv[1], model, cp);
++    if (!ctx) return fail("cannot load the mmproj");
++    if (!mtmd_decode_use_mrope(ctx)) return fail("expected an M-RoPE vision model");
++    mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, argv[3], false, mtmd_helper_init_opt_default());
++    if (!bw.bitmap) return fail("cannot decode the image");
++    mtmd_input_text text = { mtmd_default_marker(), strlen(mtmd_default_marker()), false, true };
++    const mtmd_bitmap * bitmaps[] = { bw.bitmap };
++    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
++    if (mtmd_tokenize(ctx, chunks, &text, bitmaps, 1) != 0) return fail("tokenize failed");
++    std::vector<int32_t> before, after;
++    const mtmd_input_chunk * image = nullptr;
++    for (size_t i = 0; i < mtmd_input_chunks_size(chunks); i++) {
++        const mtmd_input_chunk * c = mtmd_input_chunks_get(chunks, i);
++        if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
++            if (image) return fail("expected one image chunk");
++            image = c;
++        } else {
++            size_t n = 0;
++            const llama_token * t = mtmd_input_chunk_get_tokens_text(c, &n);
++            (image ? after : before).insert((image ? after : before).end(), t, t + n);
++        }
++    }
++    if (!image) return fail("no image chunk");
++    if (mtmd_encode_chunk(ctx, image) != 0) return fail("encode failed");
++    const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(image);
++    int32_t n = (int32_t) mtmd_image_tokens_get_n_tokens(it);
++    // vocab_only leaves n_embd unset, so take the projection width from the mmproj
++    gguf_init_params gp = { true, nullptr };
++    gguf_context * g = gguf_init_from_file(argv[1], gp);
++    int64_t key = g ? gguf_find_key(g, "clip.vision.projection_dim") : -1;
++    if (key < 0) return fail("mmproj has no clip.vision.projection_dim");
++    int32_t n_embd = (int32_t) gguf_get_val_u32(g, key);
++    gguf_free(g);
++    int32_t n_pos = (int32_t) mtmd_input_chunk_get_n_pos(image);
++    FILE * f = fopen(argv[4], "wb");
++    if (!f) return fail("cannot write OUT");
++    int32_t head[5] = { n, n_embd, n_pos, (int32_t) before.size(), (int32_t) after.size() };
++    fwrite(head, 4, 5, f);
++    fwrite(before.data(), 4, before.size(), f);
++    fwrite(after.data(), 4, after.size(), f);
++    for (int32_t i = 0; i < n; i++) {
++        mtmd_decoder_pos p = mtmd_image_tokens_get_decoder_pos(it, 0, i);
++        int32_t txy[3] = { (int32_t) p.t, (int32_t) p.y, (int32_t) p.x };
++        fwrite(txy, 4, 3, f);
++    }
++    fwrite(mtmd_get_output_embd(ctx), 4, (size_t) n * n_embd, f);
++    if (fclose(f) != 0) return fail("write failed");
++    fprintf(stderr, "citron-vision: %d tokens, n_pos %d, embd %d\n", n, n_pos, n_embd);
++    mtmd_input_chunks_free(chunks);
++    mtmd_bitmap_free(bw.bitmap);
++    mtmd_free(ctx);
++    llama_model_free(model);
++    return 0;
++}
+diff --git a/ps5/vision/rope_test.rb b/ps5/vision/rope_test.rb
+new file mode 100644
+index 0000000..14b6097
+--- /dev/null
++++ b/ps5/vision/rope_test.rb
+@@ -0,0 +1,19 @@
++# Self-check of Vision rope entries: text matches the old scalar positions, images follow llama.cpp M-RoPE.
++require_relative "../../lib/citron/vision"
++V = Citron::Vision
++words, = V.rope(V.initial_state, [5, 6, 7, 8, 9, 10])
++e = words.unpack("L<*").each_slice(8).to_a
++raise "text #{e.inspect}" unless e.each_with_index.all? { |r, s| r == [s, s, s, 0, s - s % 4, s - s % 4, s - s % 4, 0] }
++# fake a 2x3 image (nx=3, ny=2): rel (0,y,x), n_pos = 3
++img = V::Image.new("d", V::BASE, 6, 3, [0,0,0, 0,0,1, 0,0,2, 0,1,0, 0,1,1, 0,1,2], "x" * 6 * 8, [], [])
++V.instance_variable_get(:@images) << img
++ids = [1, 2] + (V::BASE...V::BASE + 6).to_a + [3]
++words, states = V.rope(V.initial_state, ids)
++e = words.unpack("L<*").each_slice(8).map { |r| r[0, 3] }
++want = [[0,0,0],[1,1,1],[2,2,2],[2,2,3],[2,2,4],[2,3,2],[2,3,3],[2,3,4],[5,5,5]]
++raise "image #{e.inspect}" unless e == want
++raise "state" unless V.scan(V.initial_state, ids) == states.last
++# split in two halves gives the same entries
++w1, s1 = V.rope(V.initial_state, ids.first(4)); w2, = V.rope(s1.last, ids.drop(4))
++raise "split" unless w1 + w2 == words
++puts "rope_test ok"
+diff --git a/shaders/decode.comp b/shaders/decode.comp
+index f731934..95d7f6f 100644
+--- a/shaders/decode.comp
++++ b/shaders/decode.comp
+@@ -144,7 +144,7 @@ void delta_prepare() {
+ }
+ // Apply text RoPE to the rotary prefix after per-head RMS normalization.
+ void rope_norm() {
+-    uint dim=p.e, base=p.a+row*p.d, pos=w[p.g], rot=p.f;
++    uint dim=p.e, base=p.a+row*p.d, rot=p.f;
+     float ss=0;
+     for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
+     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
+@@ -152,7 +152,12 @@ void rope_norm() {
+         float x=readf(base+t)*readf(p.b+t)*inv;
+         if(t<rot) {
+             uint pair=t%(rot/2), other= t<rot/2 ? t+rot/2 : t-rot/2;
+-            float theta=float(pos)*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
++#ifdef QWEN4
++            // p.g is the token's rope entry: interleaved M-RoPE takes t, y, x by pair%3 (all equal for text)
++            float theta=float(w[p.g+pair%3])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
++#else
++            float theta=float(w[p.g])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
++#endif
+             float y=readf(base+other)*readf(p.b+other)*inv;
+             x=x*cos(theta)+(t<rot/2 ? -y : y)*sin(theta);
+         }
+diff --git a/shaders/qwen4_ops.glsl b/shaders/qwen4_ops.glsl
+index 6ebb595..563ced2 100644
+--- a/shaders/qwen4_ops.glsl
++++ b/shaders/qwen4_ops.glsl
+@@ -18,7 +18,7 @@ void pool_index_key() {
+         float v=0.25*(readf(p.b+i)+readf(p.b+128+i)+readf(p.b+256+i)+readf(p.a+i));
+         pooled_dims[i]=v; ss+=v*v;
+     }
+-    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
++    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h,p.j);
+ }
+ 
+ #ifdef PROMPT
+@@ -38,7 +38,7 @@ void pool_index_key_rows() {
+         float v=0.25*(readf(p.m+i)+readf(p.m+128+i)+readf(p.m+256+i)+readf(p.a+i));
+         pooled_dims[i]=v; ss+=v*v;
+     }
+-    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h);
++    write_pool(ss,pos,p.c,p.e,p.f,p.g,p.h,p.j);
+ }
+ #endif
+ 
+diff --git a/shaders/qwen4_pool.glsl b/shaders/qwen4_pool.glsl
+index 9780a7d..c91ebdd 100644
+--- a/shaders/qwen4_pool.glsl
++++ b/shaders/qwen4_pool.glsl
+@@ -1,5 +1,5 @@
+ // Normalize and rotate the mean at the first position of its four-key pool.
+-void write_pool(float ss,uint pos,uint dest,uint norm,uint eps,uint rope,uint freq) {
++void write_pool(float ss,uint pos,uint dest,uint norm,uint eps,uint rope,uint freq,uint ropes) {
+     float inv=inversesqrt(sum64(ss)/128.0+uintBitsToFloat(eps));
+     for(uint i=lane;i<128;i+=64) pooled_dims[i]*=inv*readf(norm+i);
+     barrier();
+@@ -9,7 +9,7 @@ void write_pool(float ss,uint pos,uint dest,uint norm,uint eps,uint rope,uint fr
+         r[j]=pooled_dims[i];
+         if(i<rope) {
+             uint pair=i%(rope/2), other=i<rope/2 ? i+rope/2 : i-rope/2;
+-            float angle=float(pos-3)*pow(uintBitsToFloat(freq),-2.0*float(pair)/float(rope));
++            float angle=float(w[ropes+4+pair%3])*pow(uintBitsToFloat(freq),-2.0*float(pair)/float(rope));
+             r[j]=r[j]*cos(angle)+(i<rope/2 ? -1 : 1)*pooled_dims[other]*sin(angle);
+         }
+     }
+diff --git a/shaders/qwen4_pool_prompt.comp b/shaders/qwen4_pool_prompt.comp
+index bc83e6c..24f3118 100644
+--- a/shaders/qwen4_pool_prompt.comp
++++ b/shaders/qwen4_pool_prompt.comp
+@@ -4,7 +4,7 @@
+ layout(local_size_x=64) in;
+ layout(binding=0,std430) buffer Arena { uint w[]; };
+ layout(push_constant) uniform Params {
+-    uint input_key,state,output_key,position,norm,eps,rope,freq,count;
++    uint input_key,state,output_key,position,norm,eps,rope,freq,count,ropes;
+ } p;
+ uint lane=gl_LocalInvocationIndex;
+ shared float scratch[64],pooled_dims[128];
+@@ -26,7 +26,7 @@ void main() {
+         float v=0.25*(a+b+c+readf(p.input_key+end*128+i));
+         pooled_dims[i]=v; ss+=v*v;
+     }
+-    write_pool(ss,pos,p.output_key,p.norm,p.eps,p.rope,p.freq);
++    write_pool(ss,pos,p.output_key,p.norm,p.eps,p.rope,p.freq,p.ropes+end*8);
+     // Only group zero ever reads the incoming partial pool. It publishes
+     // the last four raw keys for a later batch or scalar replay.
+     if(gl_WorkGroupID.x==0){
+-- 
+2.53.0
+
