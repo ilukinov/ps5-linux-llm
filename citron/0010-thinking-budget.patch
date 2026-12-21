@@ -1,0 +1,107 @@
+From fa93166c613696d85b120a262cb07509aa0a6950 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sun, 20 Dec 2026 18:44:53 -0700
+Subject: [PATCH 1/2] ps5: thinking budget (CITRON_THINK_BUDGET)
+
+Past the budget the thought is closed with a short note and </think>,
+and generation resumes from the prompt cache, so a model that loops
+while thinking still answers or calls a tool instead of hitting max_tokens.
+
+Assisted-by: Claude Opus 5.5
+---
+ lib/citron/server.rb | 34 +++++++++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index bdcef1f..c4f5c10 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -300,8 +300,13 @@ module Citron
+       output = Output.new(stops, &emit)
+       call_bytes = nil
+       calls = 0
+-      reason = catch(:stop) do
+-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, prefix: @prefix_mark || 0) do |id|
++      # Cap thinking: past the budget, end the thought with a note and </think> so a looping model must act.
++      budget = Integer(ENV.fetch('CITRON_THINK_BUDGET', '0'))
++      thought = 0
++      generated = []
++      cached = nil
++      handle = proc do |id|
++          generated << id
+           timings.record_token
+           if call_bytes && id == @tool_end
+             body = call_bytes.force_encoding('UTF-8').scrub
+@@ -326,6 +331,29 @@ module Citron
+           else
+             throw :stop, 'stop' unless output.write(Vocab.piece(@vocab,id))
+           end
++          throw :think_budget, true if thinking && budget.positive? && (thought += 1) >= budget
++      end
++      reason = catch(:stop) do
++        over = catch(:think_budget) do
++          @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, prefix: @prefix_mark || 0, &handle)
++          false
++        end
++        cached = @cache.cached_tokens
++        if over
++          note = "\n\nI have thought about this long enough. I will act now on my best plan.\n"
++          warn "citron: thinking budget of #{budget} tokens reached; closing the thought"
++          throw :stop, 'stop' unless output.write(note)
++          output.finish
++          field, thinking = :content, false
++          output = Output.new(stops, &emit)
++          forced = Vocab.tokens(@vocab, note) + [@end_thinking] + Vocab.tokens(@vocab, "\n\n")
++          rest = limit - timings.predicted_n
++          # timings: nil keeps the first call's prompt and token counts
++          if rest.positive?
++            resumed = ids + generated + forced
++            @cache.generate(resumed, rest, sampling: sampling, seed: seed, reuse: true, key: cache_key, timings: nil, &handle)
++            warn "citron: resumed after the thought with #{@cache.cached_tokens} of #{resumed.size} tokens cached"
++          end
+         end
+         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
+         output.finish
+@@ -342,7 +370,7 @@ module Citron
+           'stop'
+         end
+       end
+-      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: @cache.cached_tokens},
++      [reason, {prompt_tokens: ids.size, prompt_tokens_details: {cached_tokens: cached || @cache.cached_tokens},
+                 completion_tokens: timings.predicted_n, total_tokens: ids.size + timings.predicted_n}]
+     end
+   end
+-- 
+2.53.0
+
+
+From fa75f34ff268cec2d2687f22f8ea052a2ce258ad Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Sun, 20 Dec 2026 19:06:33 -0700
+Subject: [PATCH 2/2] ps5: thinking budget note asks the model to write its
+ plan down
+
+Pi drops earlier reasoning, so a plan cut off at the budget was lost and the
+model re-derived it every turn.
+
+Assisted-by: Claude Opus 5.5
+---
+ lib/citron/server.rb | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index c4f5c10..81051b5 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -340,7 +340,7 @@ module Citron
+         end
+         cached = @cache.cached_tokens
+         if over
+-          note = "\n\nI have thought about this long enough. I will act now on my best plan.\n"
++          note = "\n\nI am out of thinking time. In my reply I will first write down my plan and the numbers I have worked out, so I do not lose them, and then make only the next single step.\n"
+           warn "citron: thinking budget of #{budget} tokens reached; closing the thought"
+           throw :stop, 'stop' unless output.write(note)
+           output.finish
+-- 
+2.53.0
+

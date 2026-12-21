@@ -144,3 +144,52 @@ OpenAI `image_url` parts with base64 `data:` URLs (Pi works once its model has `
   tokens. From the renders it judged that a phone would cover the cable hole in the back plate, so it moved the cable
   to a notch in the front lip.
 - Not supported: http(s) image URLs, video, and image input with the DFlash2 drafter.
+
+## TV stats dashboard (2026-12-20)
+
+`dash/` is a text dashboard for the TV console in AI mode: the last reply's decode speed in large digits, prefill speed,
+a chart of recent decode speeds, GPU busy %/clock, GTT and RAM use, CPU, fan and temperatures.
+Go, standard library only; build on the Mac with
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ps5dash .` and copy to `~/bin/ps5dash`.
+`ps5dash.service` runs it on tty1, starts with `llama.service` (WantedBy + PartOf) and stops for Steam.
+It switches the console to the kernel's built-in TER16x32 font (120x33) and turns console blanking off.
+tok/s comes from Citron's (or llama-server's) log lines via `journalctl -u llama.service -f`.
+Cost: ~6 MB RSS + ~15 MB for the journalctl child (mostly file-backed), ~0.4% of one core, no GPU work.
+It also runs over ssh in any terminal of at least 120x33 (`ssh -t ps5.local bin/ps5dash`, or `ps5 dash` from `mac/ps5`);
+it skips the font and blanking setup when it is not on the console. Fixed 2026-12-21: llama-server's `eval time` lines
+were never matched, so llama.cpp profiles showed no tok/s (`dash/main_test.go` checks the real lines).
+
+## Thinking budget in Citron (2026-12-20)
+
+Citron patch `citron/0010`. In long Pi agent sessions the base model at `xhigh` (and once at `high`) sometimes kept thinking
+until `max_tokens` (32k) and never acted. With `CITRON_THINK_BUDGET=N`, once a reply has N thinking tokens the server writes
+a short note, closes the thought with `</think>` and lets the model continue with its answer from the prompt cache (only ~22
+tokens are read again). The note asks the model to write its plan and numbers into the reply first, because Pi drops earlier
+reasoning between turns. Logged as `citron: thinking budget of N tokens reached`.
+
+It ended the loops (12288 in our profile), but a cut-short plan is a weak plan: in one session the model then acted
+incoherently turn after turn. Since the default moved to Swift (below), which thinks much less, the budget is **off** in the
+profiles and left as a commented line. It may help with the base model at `xhigh` or with any model that loops in thought.
+
+## Swift on Citron (2026-12-20)
+
+UkisAI's Swift fine-tune of Qwen4-35B-A3B in the same IQ2_XXS format Citron runs (`ukisai/Swift-Qwen4-35B-A3B-GGUF`; its
+second shard, the per-layer embedding table, is byte-identical to the base model's). Profile `citron-swift`, now the
+default. ~99 tok/s, image input and tool calls work. On two single-sample prompts it used 1872 vs 2240 output tokens
+(a primes task) and 755 vs 1563 (a tool task) against the base model.
+
+## Muse Glimmer 1.5 30B (2026-12-20/21)
+
+Meta's dense 30B (unsloth GGUFs). Its model card scores it above Qwen4-35B-A3B (Artificial Analysis index 34 vs 25, with
+about a third of the output tokens per task), but it is dense, so on the PS5 it is ~5x slower than Qwen4 on Citron, and
+Citron cannot run it. Profile `glimmer` (llama.cpp, UD-IQ3_XXS 13.1 GB, 64k context; the KV cache is small because 39 of 52
+layers use a 2048-token sliding window and there are 2 KV heads). llama.cpp parses its `<atem:function_calls>` tool format.
+
+- Speed: ~19 tok/s output, ~95-105 tok/s prompt reading.
+- As a text-to-cad agent (build123d phone stand): at reasoning effort `high` it thought for 6000+ tokens without writing
+  anything; at `low` it wrote the script in ~2 min and fixed one API error on the second turn, with a sensible design.
+- 2-bit (UD-IQ2_XXS, 10.7 GB): ~21 tok/s. With Glimmer's DFlash-2 drafter (`dflash-...Q4_K_M.gguf`, 1.9 GB,
+  `--spec-type draft-dflash2`): 22-25 tok/s on code at 7 drafted tokens (~50% accepted), 13-14 tok/s at 15, ~14 tok/s while
+  reasoning. Verifying a block costs the PS5 GPU nearly as much as decoding it token by token for this dense model. The
+  2-bit model needed three turns for the same CAD task (it invented build123d functions) and made a worse design.
+  Not kept.

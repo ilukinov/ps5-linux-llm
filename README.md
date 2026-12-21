@@ -4,8 +4,10 @@ A 35B mixture-of-experts model running locally on a jailbroken PlayStation 5 und
 OpenAI-compatible API and used as a coding agent backend ([Pi](https://pi.dev)). Everything here was measured on one
 console: PS5 CFI-1115A, firmware 5.00, Ubuntu 26.04 via ps5-linux-loader v2.5, booted from a Samsung T7 USB SSD.
 
-**Current setup:** [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan) with the nine patches in [`citron/`](citron/),
-model `UD-IQ2_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), 128k context.
+**Current setup:** [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan) with the patches in [`citron/`](citron/),
+128k context, model: UkisAI's Swift fine-tune of Qwen4-35B-A3B (`IQ2_XXS` from
+[ukisai/Swift-Qwen4-35B-A3B-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF)), which thinks less than the base
+model. The base `UD-IQ2_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) runs the same way.
 
 | | tok/s |
 |---|---|
@@ -41,9 +43,14 @@ without speculation, 85 with MTP + n-gram.
    an image with the Qwen4 mmproj on the GPU. Citron feeds in the embeddings with Qwen's interleaved M-RoPE positions,
    and text output stays bit-identical. A free-memory check and a text fallback keep the encoder from taking the server
    down on a 16 GB machine.
+10. **Optional thinking cap** (patch 10, off by default): with `CITRON_THINK_BUDGET=N`, a reply that has thought for N
+   tokens gets a short note and `</think>`, and the model goes on to answer from the prompt cache. It ended the base model's
+   occasional endless thinking at `xhigh` in long agent sessions, though the model then works from a cut-short plan.
+   Swift has not needed it; the profiles carry it as a commented line.
 
 Tried and not worth it on this hardware: the DFlash2 drafter (−18 to −35% on prose, needs 64k context), GPU governor tweaks,
-RustingStrata (OOM at 128k), HarnessMM. Details and numbers for everything are in [NOTES.md](NOTES.md).
+RustingStrata (OOM at 128k), HarnessMM, Muse Glimmer 1.5 30B as the daily model (stronger on paper but dense, ~19 tok/s;
+profile `glimmer` is kept) and its 2-bit build with the DFlash-2 drafter (~22-25 tok/s, worse answers). Details and numbers for everything are in [NOTES.md](NOTES.md).
 
 ## Setup
 
@@ -52,8 +59,9 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
 
 1. **Kernel command line** (`/boot/efi/cmdline.txt`): append `ttm.pages_limit=3670016`. Keep a backup of the original.
    Optional: boot to `multi-user.target` (no desktop) to free memory.
-2. **Model** into `~/models`: both shards of `UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-0000{1,2}-of-00002.gguf`
-   from unsloth/Qwen4-35B-A3B-GGUF (23.4 GB). For images, also `mmproj-F16.gguf` from the same repo, converted to Q8_0
+2. **Model** into `~/models`: both shards of `IQ2_XXS/Swift-Qwen4-35B-A3B-IQ2_XXS-0000{1,2}-of-00002.gguf` from
+   ukisai/Swift-Qwen4-35B-A3B-GGUF, or of `UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-0000{1,2}-of-00002.gguf`
+   from unsloth/Qwen4-35B-A3B-GGUF for the base model (23.4 GB). For images, also `mmproj-F16.gguf` from unsloth/Qwen4-35B-A3B-GGUF, converted to Q8_0
    with `citron/quant_mmproj.py` (needs numpy, pyyaml and llama.cpp's `gguf-py`) and saved as
    `~/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf`. Delete the `CITRON_MMPROJ` line from the profile to run text-only.
 3. **Citron** at upstream commit `1dae5ce`, with the patches:
@@ -69,7 +77,7 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
    Install Citron's build dependencies first (see its README: Ruby with headers, Rake, CMake, compilers with OpenMP, Vulkan
    headers, `glslc`, the `webrick` gem).
 4. **Service:** copy `ps5/run-llama.sh` to `~/`, `ps5/llama-profile` to `~/bin/`, the `ps5/*.env` profiles to `~/profiles/`,
-   `ps5/citron.env` to `~/llama.env`, and `ps5/llama.service` to `/etc/systemd/system/`, then
+   `ps5/citron-swift.env` (or `ps5/citron.env` for the base model) to `~/llama.env`, and `ps5/llama.service` to `/etc/systemd/system/`, then
    `sudo systemctl enable --now llama.service`. For image input also install `ps5/llama.service.d-oom.conf` as
    `/etc/systemd/system/llama.service.d/oom.conf`. The service needs `SupplementaryGroups=render video`, or it silently runs on the CPU.
    The first requests after a start compile shaders; `run-llama.sh` sends warm-up prompts (put any ~5k-token text in
@@ -86,9 +94,20 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
 
 **Security:** the server has no authentication and listens on all interfaces. Keep it on a trusted LAN.
 
-Other profiles (`llama-profile coding|long|swift|citron`) run llama.cpp instead; they need llama.cpp built with Vulkan
+Other profiles (`llama-profile coding|long|swift|glimmer`) run llama.cpp instead; they need llama.cpp built with Vulkan
 (see [NOTES.md](NOTES.md) for flags, the `vulkan-top-k-rows/` port, which upstream has since superseded, and `upstream/` for
 the llama.cpp fixes).
+
+## TV stats dashboard
+
+[`dash/`](dash/) shows live stats on the TV while the PS5 is in AI mode: the last reply's speed in large digits, a chart of
+recent speeds, GPU, memory, CPU, fan and temperatures. Go, standard library only, ~6 MB of memory. Build on any machine with
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ps5dash .`, copy it to `~/bin/ps5dash` and install
+`ps5dash.service`, which runs it on tty1 alongside `llama.service`. The same screen works over ssh in a 120x33 terminal
+(`ssh -t ps5.local bin/ps5dash`).
+
+`mac/ps5` is the client-side helper: `ps5 status`, `ps5 ai [profile]` (switch the model), `ps5 models`, `ps5 dash`, and
+`ps5 game`/`ps5 pad` for a Steam setup that shares the console (its units are not in this repo).
 
 ## Known limits
 
@@ -104,9 +123,10 @@ the llama.cpp fixes).
 
 | path | what |
 |---|---|
-| `citron/` | Citron patches 0001–0009, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
+| `citron/` | Citron patches 0001–0010, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
 | `ps5/` | systemd service and OOM drop-in, `run-llama.sh`, profiles, `llama-profile` |
-| `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`) and a restart helper |
+| `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`), a restart helper and the `ps5` command |
+| `dash/` | the TV stats dashboard and its service |
 | `results/`, `logs/` | raw benchmark data |
 | `upstream/` | llama.cpp fix and benchmark comments posted upstream |
 | `vulkan-top-k-rows/` | Vulkan kernel for Qwen4's sparse attention in llama.cpp (superseded upstream) |

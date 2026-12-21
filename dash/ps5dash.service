@@ -1,0 +1,19 @@
+[Unit]
+Description=PS5 stats dashboard on the TV (AI mode)
+After=mode-chooser.service llama.service
+PartOf=llama.service
+Conflicts=getty@tty1.service steam-session.service
+
+[Service]
+User=ps5
+SupplementaryGroups=video render adm
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+ExecStart=/home/ps5/bin/ps5dash
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=llama.service

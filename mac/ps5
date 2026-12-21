@@ -1,0 +1,28 @@
+#!/bin/sh
+# switch the PS5 between Steam on the TV and the AI server (only one fits in memory)
+H=ps5@ps5.local
+usage() {
+  cat <<EOF
+usage: ps5 <command>
+  status          is Steam or the AI server running, and which model
+  game            start Steam on the TV (stops the AI server), then pair the pad
+  pad             pair the controller
+  ai [model]      start the AI server; with a model, switch to it first
+  dash            show the TV stats dashboard here (needs a 120x33 terminal; Ctrl-C quits)
+  models          list the models (profiles) ai can run, * marks the current one
+EOF
+}
+case "$1" in
+  game)   ssh $H systemctl start steam-session.service && echo "Steam is starting on the TV (AI server stopped)"
+          ssh $H bin/pair-pad.sh;;
+  pad)    ssh $H bin/pair-pad.sh;;
+  ai)     if [ -n "$2" ]; then ssh $H bin/llama-profile "$2"
+          else ssh $H systemctl start llama.service && echo "AI server starting (Steam closed); ready in ~30-60s"; fi;;
+  dash)   ssh -t $H bin/ps5dash;;
+  models) ssh $H 'for f in profiles/*.env; do n=$(basename $f .env); c=" "; cmp -s $f llama.env && c="*"
+            e=$(grep -q "^ENGINE=citron" $f && echo citron || echo llama.cpp)
+            printf "%s %-13s %-10s %s\n" "$c" "$n" "$e" "$( (grep "^MODEL=" $f || echo =Qwen4-35B-A3B-UD-IQ2_XXS) | cut -d= -f2 | sed "s/-00001-of-0000.//")"; done';;
+  status) ssh $H 'systemctl is-active steam-session.service llama.service; grep "^MODEL=" llama.env | cut -d= -f2' \
+            | paste - - - | awk '{print "steam:", $1, " ai:", $2, " model:", $3}';;
+  *)      usage; [ -z "$1" ] || exit 1;;
+esac

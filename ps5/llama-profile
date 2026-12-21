@@ -1,10 +1,10 @@
 #!/bin/sh
-# usage: llama-profile [swift|coding|long|citron|show]   switch the Qwen server profile and restart it
+# usage: llama-profile [swift|coding|long|citron|citron-swift|glimmer|show]   switch the Qwen server profile and restart it
 set -e
 d=/home/ps5/profiles
 case "${1:-show}" in
   show) cat /home/ps5/llama.env; exit 0 ;;
-  coding|long|swift|citron) cp "$d/$1.env" /home/ps5/llama.env ;;
+  coding|long|swift|citron|citron-swift|glimmer) cp "$d/$1.env" /home/ps5/llama.env ;;
   *) echo "profiles: $(ls $d | sed 's/\.env//' | tr '\n' ' ')"; exit 1 ;;
 esac
 sudo -n /usr/bin/systemctl restart llama.service
