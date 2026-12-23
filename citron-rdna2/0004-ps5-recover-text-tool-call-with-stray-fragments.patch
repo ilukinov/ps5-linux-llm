@@ -1,0 +1,60 @@
+From b4cdf1532551eb3119d66efa2e143c40abaa726e Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Mon, 21 Dec 2026 17:33:36 -0700
+Subject: [PATCH] ps5: recover a text tool call with stray fragments between
+ parameters
+
+Seen at xhigh after the thinking budget: a write call with a stray
+</parameter> and < after the content. salvage_call now rebuilds the call from
+the parameters it finds. Test: ps5/salvage_test.rb.
+---
+ lib/citron/chat.rb  |  4 +++-
+ ps5/salvage_test.rb | 21 +++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+ create mode 100644 ps5/salvage_test.rb
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index 66bfc0e..bdb4701 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -156,7 +156,9 @@ module Citron
+       tail = text[-65536..] || text
+       m = /<(?:function=)?([A-Za-z0-9_.:-]+)>\s*((?:<parameter=[^>\n]+>.*?<\/parameter>\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
+       return unless m && @schemas[m[1]]
+-      parse_call("<function=#{m[1]}>\n#{m[2].strip}\n</function>")
++      # Rebuild from the parameters found, skipping stray fragments between them (seen: "</parameter>\n<\n</parameter>").
++      params = m[2].scan(/<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>/m).map { |k, v| "<parameter=#{k}>\n#{v}\n</parameter>" }
++      parse_call("<function=#{m[1]}>\n#{params.join("\n")}\n</function>")
+     end
+ 
+     private
+diff --git a/ps5/salvage_test.rb b/ps5/salvage_test.rb
+new file mode 100644
+index 0000000..46e30e7
+--- /dev/null
++++ b/ps5/salvage_test.rb
+@@ -0,0 +1,21 @@
++# ruby ps5/salvage_test.rb (in ~/citron-mv): checks Chat#salvage_call on the failure Pi hit and on text that must stay text.
++require 'json'
++require 'securerandom'
++require_relative '../lib/citron/chat'
++tools = [{'type' => 'function', 'function' => {'name' => 'bash', 'parameters' => {'type' => 'object',
++          'properties' => {'command' => {'type' => 'string'}, 'timeout' => {'type' => 'number'}}}}}]
++chat = Citron::Chat.new([{'role' => 'user', 'content' => 'hi'}], tools, 'auto')
++bad = "Compress and continue:\n\n <bash>\n <parameter=command>\n cd /tmp && ls\n </parameter>\n </function>\n"
++call = chat.salvage_call(bad)
++raise "no call: #{call.inspect}" unless call && call[:function][:name] == 'bash'
++args = JSON.parse(call[:function][:arguments])
++raise "args #{args}" unless args['command'].strip == 'cd /tmp && ls'
++ok = chat.salvage_call("x\n<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>")
++raise "full form #{ok.inspect}" unless ok && JSON.parse(ok[:function][:arguments]) == {'command' => 'pwd', 'timeout' => 5}
++raise 'unknown tool salvaged' if chat.salvage_call("<rm>\n<parameter=x>\n1\n</parameter>\n</function>")
++raise 'mid-text salvaged' if chat.salvage_call("<bash>\n<parameter=command>\nls\n</parameter>\n</function>\nThen I will explain.")
++raise 'plain text salvaged' if chat.salvage_call('Use <bash> to run things.')
++stray = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n<\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>"
++c2 = chat.salvage_call(stray)
++raise "stray fragment #{c2.inspect}" unless c2 && JSON.parse(c2[:function][:arguments]) == {'command' => 'ls', 'timeout' => 5}
++puts 'salvage ok'
+-- 
+2.53.0
+

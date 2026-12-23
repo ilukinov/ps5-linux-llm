@@ -4,19 +4,27 @@ A 35B mixture-of-experts model running locally on a jailbroken PlayStation 5 und
 OpenAI-compatible API and used as a coding agent backend ([Pi](https://pi.dev)). Everything here was measured on one
 console: PS5 CFI-1115A, firmware 5.00, Ubuntu 26.04 via ps5-linux-loader v2.5, booted from a Samsung T7 USB SSD.
 
-**Current setup:** [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan) with the patches in [`citron/`](citron/),
-128k context, model: UkisAI's Swift fine-tune of Qwen4-35B-A3B (`IQ2_XXS` from
-[ukisai/Swift-Qwen4-35B-A3B-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF)), which thinks less than the base
-model. The base `UD-IQ2_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) runs the same way.
+**Current setup:** MakerViking's RDNA2 fork of [Citron](https://github.com/kazuho/citron) (Ruby + Vulkan,
+[MakerViking/citron `rdna2-6900xt`](https://github.com/MakerViking/citron/tree/rdna2-6900xt), written for the RX 6900 XT)
+with the patches in [`citron-rdna2/`](citron-rdna2/), a DFlash2 draft model, 112k context. Model: UkisAI's Swift fine-tune of
+Qwen4-35B-A3B (`IQ2_XXS` from [ukisai/Swift-Qwen4-35B-A3B-GGUF](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF)),
+which thinks less than the base model. The base `UD-IQ2_XXS` from
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) runs the same way.
 
-| | tok/s |
-|---|---|
-| writing (new code, prose) | **~97–100** |
-| writing copy-heavy output (file edits), with n-gram speculation | **150–200** |
-| prompt reading | ~430–550 (2.8k–69k tokens) |
-| context | 128k tokens, one GPU arena of ~12.1–12.4 GiB |
-| follow-up turn of an agent session | ~2 s (cached prefix) |
-| image input (1024-token image) | ~7.5 s to encode + ~2 s to read |
+| | fork + drafter (current) | upstream Citron + our patches ([previous](#previous-setup-more-memory-headroom)) |
+|---|---|---|
+| writing new code | **~145–159** | ~97–101 |
+| writing prose | ~90 | ~97–100 |
+| file edits (copy-heavy) | **~243** | 150–206 (n-gram speculation) |
+| prompt reading (19k tokens) | **~620** | ~390–516 |
+| thinking benchmark (12 runs, `xhigh`) | ~134, 194 s | ~105, 230 s |
+| real Pi agent session | ~110 writing, ~470 reading | ~104 writing |
+| context | 112k | 128k |
+| draft model in memory | ~1 GB | none |
+| image input | CPU encoder, loaded per image: 6 s small, 24 s full screenshot | GPU encoder: ~7.5 s + ~2 s to read |
+
+An autonomous Pi run on the current setup (write a checklist for a small SQL engine in Python, then build and test it
+step by step, unattended) finished in 22 min at `xhigh`: 14/14 steps, 13 commits, 143 tests passing, no server errors.
 
 For comparison on the same console: PS5LM (the native homebrew app) on FW 5.00 ~30 tok/s; llama.cpp on PS5 Linux 53–68 tok/s
 without speculation, 85 with MTP + n-gram.
@@ -46,9 +54,19 @@ without speculation, 85 with MTP + n-gram.
 10. **Optional thinking cap** (patch 10, off by default): with `CITRON_THINK_BUDGET=N`, a reply that has thought for N
    tokens gets a short note and `</think>`, and the model goes on to answer from the prompt cache. It ended the base model's
    occasional endless thinking at `xhigh` in long agent sessions, though the model then works from a cut-short plan.
-   Swift has not needed it; the profiles carry it as a commented line.
+   Swift on upstream Citron has not needed it; those profiles carry it as a commented line. The current profile has it on.
+11. **Message text stays text** (patch 11, a port of upstream `3b5115c`): a message that mentions `<|im_end|>` or `<think>`
+   is tokenized as plain text instead of being rejected or read as control tokens.
+12. **The RDNA2 fork** ([`citron-rdna2/`](citron-rdna2/)): MakerViking's fork replaces the WMMA shaders with dot-product
+   kernels, which read prompts faster here (~620 vs ~390–516 tok/s at 19k tokens) even though the PS5 GPU has no accelerated int8 dot product, and adds
+   DFlash2 drafting combined with prompt lookup, switching sampling settings without a graph rebuild, and a GPU image
+   encoder. Our four patches on top: run on the PS5 iGPU with unified memory (patch 1 also carries the server options,
+   `MADV_RANDOM` and tool-call recovery of `citron/` patches 3–5 and 7), load the image encoders only while an image is encoded (CPU, Q8_0 mmproj), the thinking cap, and recovery
+   of a text tool call with stray fragments between its parameters. `CITRON_PREFETCH=0` turns off the fork's weight
+   prefetch, which targets the 6900 XT's Infinity Cache and costs ~5% here.
 
-Tried and not worth it on this hardware: the DFlash2 drafter (−18 to −35% on prose, needs 64k context), GPU governor tweaks,
+Tried and not worth it on this hardware: the DFlash2 drafter in upstream Citron (−18 to −35% on prose, needs 64k context;
+the fork's implementation is what made it pay), GPU governor tweaks,
 RustingStrata (OOM at 128k), HarnessMM, Muse Glimmer 1.5 30B as the daily model (stronger on paper but dense, ~19 tok/s;
 profile `glimmer` is kept) and its 2-bit build with the DFlash-2 drafter (~22-25 tok/s, worse answers). Details and numbers for everything are in [NOTES.md](NOTES.md).
 
@@ -64,10 +82,29 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
    from unsloth/Qwen4-35B-A3B-GGUF for the base model (23.4 GB). For images, also `mmproj-F16.gguf` from unsloth/Qwen4-35B-A3B-GGUF, converted to Q8_0
    with `citron/quant_mmproj.py` (needs numpy, pyyaml and llama.cpp's `gguf-py`) and saved as
    `~/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf`. Delete the `CITRON_MMPROJ` line from the profile to run text-only.
-3. **Citron** at upstream commit `1dae5ce`, with the patches:
+3. **Citron.** The current setup is the RDNA2 fork at commit `f79db45`:
+   ```sh
+   sudo apt install libwebp-dev pkg-config      # on top of Citron's own build dependencies (below)
+   git clone -b rdna2-6900xt https://github.com/MakerViking/citron ~/citron-mv && cd ~/citron-mv
+   git checkout -b ps5 f79db45 && git am /path/to/this/repo/citron-rdna2/000*.patch
+   JOBS=4 rake                                  # no wrapper needed; more jobs can run out of memory
+   ```
+   It needs the DFlash2 drafter with its own output head. Download `Qwen4-35B-A3B-DFlash2-BF16.gguf` from
+   [gufo-org/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF), add the model's head and
+   quantize (llama.cpp's `gguf-py` and `llama-quantize`):
+   ```sh
+   cd ~/models
+   python3 /path/to/this/repo/citron-rdna2/add-head.py Qwen4-35B-A3B-DFlash2-BF16.gguf \
+     Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf /tmp/dflash2-head.gguf    # the base model's head; we run it with Swift too
+   llama-quantize --allow-requantize --tensor-type "selector_.*=bf16" --tensor-type "^output\.weight=q6_k" \
+     /tmp/dflash2-head.gguf Qwen4-35B-A3B-DFlash2-Q8_0-head.gguf q8_0
+   ```
+   Images use the fork's built-in CPU encoder (libmtmd, built by `rake`) with the Q8_0 mmproj from step 2.
+
+   For the [previous setup](#previous-setup-more-memory-headroom), use upstream Citron at commit `1dae5ce` with the patches:
    ```sh
    git clone https://github.com/kazuho/citron ~/citron && cd ~/citron
-   git checkout -b ps5 1dae5ce && git am /path/to/this/repo/citron/000*.patch
+   git checkout -b ps5 1dae5ce && git am /path/to/this/repo/citron/00*.patch
    mkdir -p ps5 && cp /path/to/this/repo/citron/glslc-wrapper ps5/glslc && chmod +x ps5/glslc
    PATH=$PWD/ps5:$PATH JOBS=4 rake      # the wrapper builds shaders with -DNO_COOPMAT; more jobs can run out of memory
    rake chat_ui
@@ -77,7 +114,8 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
    Install Citron's build dependencies first (see its README: Ruby with headers, Rake, CMake, compilers with OpenMP, Vulkan
    headers, `glslc`, the `webrick` gem).
 4. **Service:** copy `ps5/run-llama.sh` to `~/`, `ps5/llama-profile` to `~/bin/`, the `ps5/*.env` profiles to `~/profiles/`,
-   `ps5/citron-swift.env` (or `ps5/citron.env` for the base model) to `~/llama.env`, and `ps5/llama.service` to `/etc/systemd/system/`, then
+   `ps5/citron-rdna2.env` (or `ps5/citron-swift.env` for the previous setup, `ps5/citron.env` for it with the base model) to
+   `~/llama.env`, and `ps5/llama.service` to `/etc/systemd/system/`, then
    `sudo systemctl enable --now llama.service`. For image input also install `ps5/llama.service.d-oom.conf` as
    `/etc/systemd/system/llama.service.d/oom.conf`. The service needs `SupplementaryGroups=render video`, or it silently runs on the CPU.
    The first requests after a start compile shaders; `run-llama.sh` sends warm-up prompts (put any ~5k-token text in
@@ -94,6 +132,19 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
 
 **Security:** the server has no authentication and listens on all interfaces. Keep it on a trusted LAN.
 
+## Previous setup (more memory headroom)
+
+Before the fork, the console ran upstream Citron with the patches in [`citron/`](citron/): no draft model, 128k context,
+and no ~1 GB draft model in memory. New code is ~35% slower (~100 tok/s) and prompts read slower, but it leaves
+more room on the 16 GB shared between CPU and GPU, keeps the full 128k context, and encodes images on the GPU. Use it if
+the fork runs out of memory with your workload, or if you want the full context.
+
+Both setups install side by side (`~/citron` and `~/citron-mv`). Switch on the PS5 with `llama-profile citron-swift`
+(previous) or `llama-profile citron-rdna2` (current), or from another machine with `mac/ps5`: `ps5 ai citron-swift` /
+`ps5 ai citron-rdna2`. The profile restarts the server; `ps5 status` shows which one is running. With the previous
+setup the thinking cap is off by default; if the model sometimes thinks until the reply limit at `xhigh`, uncomment
+`CITRON_THINK_BUDGET` in its profile or use Pi's `high`.
+
 Other profiles (`llama-profile coding|long|swift|glimmer`) run llama.cpp instead; they need llama.cpp built with Vulkan
 (see [NOTES.md](NOTES.md) for flags, the `vulkan-top-k-rows/` port, which upstream has since superseded, and `upstream/` for
 the llama.cpp fixes).
@@ -106,16 +157,22 @@ recent speeds, GPU, memory, CPU, fan and temperatures. Go, standard library only
 `ps5dash.service`, which runs it on tty1 alongside `llama.service`. The same screen works over ssh in a 120x33 terminal
 (`ssh -t ps5.local bin/ps5dash`).
 
-`mac/ps5` is the client-side helper: `ps5 status`, `ps5 ai [profile]` (switch the model), `ps5 models`, `ps5 dash`, and
+`mac/ps5` is the client-side helper: `ps5 status` (shows the profile), `ps5 ai [profile]` (switch the engine or model), `ps5 models`, `ps5 dash`, and
 `ps5 game`/`ps5 pad` for a Steam setup that shares the console (its units are not in this repo).
 
 ## Known limits
 
 - 16 GB is shared by CPU and GPU: two long (60k-token) conversations alternating cannot both stay cached, so each switch
   re-reads the whole context (~2.5 min).
-- Citron rebuilds its GPU graph (~25 s) when top-k or the penalties change between requests; the profile pins
-  `--presence-penalty 0`.
-- Prompt reading is limited by the emulated matrix math (no WMMA on RDNA2).
+- Upstream Citron rebuilds its GPU graph (~25 s) when top-k or the penalties change between requests; the profile pins
+  `--presence-penalty 0`. The fork switches without a rebuild, but it allocates a new output head, which at 128k plus the
+  drafter no longer fits (HTTP 500): that is why the current profile uses 112k.
+- The fork's GPU image encoder (BF16 mmproj, ~900 MiB) does not fit next to the model and drafter: RADV splits the memory
+  into two heaps with their own budgets, and the PS5 has only a 512 MiB VRAM carve-out. Do not make GPU allocations spill
+  past those budgets: an experiment that did hard-hung the console (global out-of-memory).
+- Prompt reading in upstream Citron is limited by the emulated matrix math (no WMMA on RDNA2); the fork's dot-product
+  kernels are faster but still have no hardware int8 dot product here.
+- With a thinking cap, the model works from a cut-short plan; the note asks it to write the plan down first.
 - Images: base64 `data:` URLs only, capped at 1024 tokens. An image is encoded only when at least 1100 MiB is free;
   otherwise the model gets the note `[image not shown: ...]` in place of the image. No video.
 
@@ -123,17 +180,19 @@ recent speeds, GPU, memory, CPU, fan and temperatures. Go, standard library only
 
 | path | what |
 |---|---|
-| `citron/` | Citron patches 0001–0010, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
+| `citron-rdna2/` | patches 0001–0004 for MakerViking's RDNA2 fork, `add-head.py` for the drafter, its benchmark and check scripts |
+| `citron/` | upstream Citron patches 0001–0011, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
 | `ps5/` | systemd service and OOM drop-in, `run-llama.sh`, profiles, `llama-profile` |
 | `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`), a restart helper and the `ps5` command |
 | `dash/` | the TV stats dashboard and its service |
 | `results/`, `logs/` | raw benchmark data |
-| `upstream/` | llama.cpp fix and benchmark comments posted upstream |
+| `upstream/` | llama.cpp fix and benchmark comments drafted for upstream (not posted) |
 | `vulkan-top-k-rows/` | Vulkan kernel for Qwen4's sparse attention in llama.cpp (superseded upstream) |
 | `NOTES.md` | the full lab notebook, in order |
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The patches in `citron/` modify [kazuho/citron](https://github.com/kazuho/citron) (MIT) and
+MIT, see [LICENSE](LICENSE). The patches in `citron/` modify [kazuho/citron](https://github.com/kazuho/citron) (MIT), those
+in `citron-rdna2/` modify [MakerViking/citron](https://github.com/MakerViking/citron) (a fork of it), and
 those in `upstream/` and `vulkan-top-k-rows/` modify [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT); they keep
 their projects' licenses. Model weights are not included.

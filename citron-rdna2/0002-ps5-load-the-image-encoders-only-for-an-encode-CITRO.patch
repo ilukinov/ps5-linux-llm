@@ -1,0 +1,143 @@
+From 35047f3195cc76d1d3564af8a03b3116e485739e Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Mon, 21 Dec 2026 15:09:41 -0700
+Subject: [PATCH 2/2] ps5: load the image encoders only for an encode
+ (CITRON_VISION_LAZY)
+
+CITRON_VISION_CPU_MMPROJ gives the CPU encoder (preprocessing and fallback)
+a smaller file such as Q8_0; with CITRON_VISION_LAZY it and the GPU encoder
+are loaded for an encode and released after it, one at a time. Layout comes
+from the image header (Vision.grid), so cached images load nothing.
+CITRON_IMAGE_MAX_TOKENS caps image tokens (1024: a big screenshot encodes in
+24 s instead of 70 on the PS5 CPU, with less memory).
+---
+ lib/citron/image_encoder.rb | 45 ++++++++++++++++++++++++++++++++-----
+ lib/citron/images.rb        |  2 +-
+ lib/citron/vision.rb        |  2 +-
+ 3 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/lib/citron/image_encoder.rb b/lib/citron/image_encoder.rb
+index 25fbd48..50f8a2a 100644
+--- a/lib/citron/image_encoder.rb
++++ b/lib/citron/image_encoder.rb
+@@ -38,7 +38,15 @@ module Citron
+ 
+     def initialize(mmproj_path, model, gpu: ENV['CITRON_VISION_GPU'] != '0')
+       @path = mmproj_path
+-      @cpu = Images.open_vision(mmproj_path, model)
++      # ps5 (16 GB unified memory): CITRON_VISION_CPU_MMPROJ gives the CPU encoder (preprocessing and fallback) a
++      # smaller file, e.g. Q8_0, while the GPU encoder reads the BF16 one. With CITRON_VISION_LAZY both are loaded
++      # only for an encode and released after it, one at a time, so they never hold RAM between images.
++      @cpu_path = ENV['CITRON_VISION_CPU_MMPROJ'] || mmproj_path
++      @model = model
++      @lazy = !!ENV['CITRON_VISION_LAZY']
++      @cpu = Images.open_vision(@cpu_path, model)
++      @min_tokens, @max_tokens = @cpu.min_tokens, @cpu.max_tokens
++      release_cpu if @lazy
+       @gpu_wanted = @gpu_allowed = gpu
+       @failures = 0
+       @gpu = nil
+@@ -46,7 +54,8 @@ module Citron
+       @window = false
+     end
+ 
+-    def layout(bytes) = @cpu.layout(bytes)
++    # From the image header alone: needs no loaded encoder.
++    def layout(bytes) = Vision.grid(bytes, @min_tokens, @max_tokens)
+ 
+     # Identity of the projector file for cache keys (see Images.identity).
+     def identity = Images.identity(@path)
+@@ -90,9 +99,14 @@ module Citron
+       start = clock
+       nx, ny = layout(bytes)
+       @last_backend = backend(nx, ny)
+-      media = @last_backend == 'cpu' ? @cpu.encode(bytes) : gpu_encode(bytes)
++      media = @last_backend == 'cpu' ? cpu_encode(bytes) : gpu_encode(bytes)
+       @last_seconds = clock - start
+       media
++    ensure
++      if @lazy
++        release_cpu
++        release_gpu
++      end
+     end
+ 
+     def close
+@@ -105,11 +119,30 @@ module Citron
+ 
+     def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+ 
++    def cpu = (@cpu ||= Images.open_vision(@cpu_path, @model))
++
++    def cpu_encode(bytes)
++      release_gpu if @lazy
++      cpu.encode(bytes)
++    end
++
++    def release_cpu
++      @cpu&.close
++      @cpu = nil
++    end
++
++    # Frees the GPU encoder's host arena but keeps the attachment, so the next encode rebuilds it.
++    def release_gpu
++      @gpu&.close
++      @gpu = nil
++    end
++
+     def gpu_encode(bytes)
+       raise 'GPU image encode outside the encoder window (it must precede the prefill)' unless @window
+       raise 'GPU image encode while a text submission is in flight' if @idle && !@idle.call
+       # Corrupt data fails here, as a client error, before the GPU is involved.
+-      pixels, nx, ny, digest = @cpu.preprocess(bytes)
++      pixels, nx, ny, digest = cpu.preprocess(bytes)
++      release_cpu if @lazy
+       begin
+         unless @gpu
+           start = clock
+@@ -121,14 +154,14 @@ module Citron
+         # Deterministic for this grid and workspace (backend checked the same plan).
+         warn "citron: #{e.message}; encoding on the CPU"
+         @last_backend = 'cpu'
+-        return @cpu.encode(bytes)
++        return cpu_encode(bytes)
+       rescue StandardError => e
+         warn "citron: GPU image encoder failed (#{e.class}: #{e.message}); using the CPU encoder until the next graph build"
+         @gpu_allowed = false
+         @failures += 1
+         detach
+         @last_backend = 'cpu'
+-        return @cpu.encode(bytes)
++        return cpu_encode(bytes)
+       end
+       Media.new(nx: nx, ny: ny, digest: digest, embeddings: embeddings)
+     end
+diff --git a/lib/citron/images.rb b/lib/citron/images.rb
+index 6dbe447..a07d52d 100644
+--- a/lib/citron/images.rb
++++ b/lib/citron/images.rb
+@@ -15,7 +15,7 @@ module Citron
+     # llama.cpp defaults for qwen3vl (merged tokens per image). They are part of the
+     # embedding cache key, so a different budget can never reuse a stale encoding.
+     MIN_TOKENS = 8
+-    MAX_TOKENS = 2116
++    MAX_TOKENS = Integer(ENV.fetch("CITRON_IMAGE_MAX_TOKENS", "2116")) # ps5: 1024 halves encode time and memory
+     VISION_THREADS = 12
+     # llama-mtmd-cli's default media marker, used by the stdin CLI.
+     CLI_MARKER = '<__media__>'.b.freeze
+diff --git a/lib/citron/vision.rb b/lib/citron/vision.rb
+index d51bd95..d5955c3 100644
+--- a/lib/citron/vision.rb
++++ b/lib/citron/vision.rb
+@@ -21,7 +21,7 @@ module Citron
+   class Vision
+     DEFAULT_THREADS = 12
+     MIN_TOKENS = 8
+-    MAX_TOKENS = 2116
++    MAX_TOKENS = Integer(ENV.fetch("CITRON_IMAGE_MAX_TOKENS", "2116")) # ps5: 1024 halves encode time and memory
+     EMBEDDING_SIZE = 2048
+ 
+     attr_reader :path, :threads, :min_tokens, :max_tokens
+-- 
+2.53.0
+

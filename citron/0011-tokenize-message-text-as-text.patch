@@ -1,0 +1,332 @@
+From 418f3b847ff4c33a59e6943bd1f1bf14a6f3ea7e Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Mon, 21 Dec 2026 13:37:12 -0700
+Subject: [PATCH] ps5: tokenize message text as text (port of upstream 3b5115c)
+
+Messages that mention <|im_end|>, <|endoftext|> or <think> were refused
+with 400 (or, for <think>, became the real token). Port of upstream
+3b5115c onto our image input: Vision.tokens also tokenizes its text
+pieces with Chat.tokens, and the pinned system-prompt checkpoint uses
+the same tokenization. Plain prompts give the same tokens as before
+(real-vocab check); a message mentioning <|im_end|> gets 2 delimiters,
+not 3.
+---
+ ext/citron/vocab.c   | 33 ++++++++++++++---
+ lib/citron/chat.rb   | 85 ++++++++++++++++++++++++++++++++++++++++----
+ lib/citron/server.rb |  8 +++--
+ lib/citron/vision.rb |  4 +--
+ test/server_test.rb  | 28 ++++++++++++++-
+ 5 files changed, 141 insertions(+), 17 deletions(-)
+
+diff --git a/ext/citron/vocab.c b/ext/citron/vocab.c
+index d4dc90f..8e2a30d 100644
+--- a/ext/citron/vocab.c
++++ b/ext/citron/vocab.c
+@@ -41,16 +41,23 @@ static VALUE vocab_close(VALUE self, VALUE value) {
+     return Qnil;
+ }
+ 
+-static VALUE tokens(VALUE self, VALUE model, VALUE text) {
++/* Vocab.tokens(model, text, parse_special = true, add_special = true): with
++ * parse_special false, the text of control tokens is tokenized as ordinary text. */
++static VALUE tokens(int argc, VALUE *argv, VALUE self) {
++    VALUE model, text, parse, add;
++    rb_scan_args(argc, argv, "22", &model, &text, &parse, &add);
++    bool parse_special = NIL_P(parse) || RTEST(parse), add_special = NIL_P(add) || RTEST(add);
+     const struct llama_vocab *v = vocabulary(model);
+     StringValue(text);
+     long length = RSTRING_LEN(text);
+     if (length > INT32_MAX) rb_raise(rb_eRangeError, "prompt too long");
+-    int n = -llama_tokenize(v, RSTRING_PTR(text), length, NULL, 0, true, true);
++    if (length == 0 && !add_special) return rb_ary_new();
++    int n = -llama_tokenize(v, RSTRING_PTR(text), length, NULL, 0, add_special, parse_special);
++    if (n == 0 && !add_special) return rb_ary_new();
+     if (n <= 0) rb_raise(rb_eArgError, "empty prompt");
+     VALUE storage;
+     llama_token *ids = RB_ALLOCV_N(llama_token, storage, n);
+-    if (llama_tokenize(v, RSTRING_PTR(text), length, ids, n, true, true) != n)
++    if (llama_tokenize(v, RSTRING_PTR(text), length, ids, n, add_special, parse_special) != n)
+         rb_raise(rb_eRuntimeError, "tokenization failed");
+     VALUE result = rb_ary_new_capa(n);
+     for (int i = 0; i < n; ++i) rb_ary_push(result, INT2NUM(ids[i]));
+@@ -70,6 +77,23 @@ static VALUE piece(VALUE self, VALUE model, VALUE token) {
+     return result;
+ }
+ 
++/* The tokens whose text is matched before tokenizing, as llama.cpp does with
++ * them: [id, text, user_defined], where only user-defined ones are still matched
++ * when parse_special is false. */
++static VALUE specials(VALUE self, VALUE model) {
++    const struct llama_vocab *v = vocabulary(model);
++    VALUE result = rb_ary_new();
++    int n = llama_vocab_n_tokens(v);
++    for (int id = 0; id < n; ++id) {
++        enum llama_token_attr attr = llama_vocab_get_attr(v, id);
++        if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN))) continue;
++        const char *text = llama_vocab_get_text(v, id);
++        rb_ary_push(result, rb_ary_new_from_args(3, INT2NUM(id), rb_utf8_str_new_cstr(text),
++                                                 (attr & LLAMA_TOKEN_ATTR_USER_DEFINED) ? Qtrue : Qfalse));
++    }
++    return result;
++}
++
+ static VALUE eog(VALUE self, VALUE model, VALUE token) {
+     return llama_vocab_is_eog(vocabulary(model), NUM2INT(token)) ? Qtrue : Qfalse;
+ }
+@@ -80,7 +104,8 @@ void citron_init_vocab(VALUE citron) {
+     rb_undef_alloc_func(vocab_class);
+     rb_define_singleton_method(mod, "open", vocab_open, 1);
+     rb_define_singleton_method(mod, "close", vocab_close, 1);
+-    rb_define_singleton_method(mod, "tokens", tokens, 2);
++    rb_define_singleton_method(mod, "tokens", tokens, -1);
++    rb_define_singleton_method(mod, "specials", specials, 1);
+     rb_define_singleton_method(mod, "piece", piece, 2);
+     rb_define_singleton_method(mod, "eog?", eog, 2);
+ }
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index d80bdcd..d52c659 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -7,6 +7,12 @@ module Citron
+   class Chat
+     attr_reader :tools, :images, :marker
+ 
++    # Message text is marked in the rendered prompt with bytes that valid UTF-8
++    # never contains, so that the tokens of its text are never read as the
++    # template's delimiters (see Chat.tokens; from upstream 3b5115c).
++    OPEN = "\xFF".b.freeze
++    CLOSE = "\xFE".b.freeze
++
+     def initialize(messages, tools, choice)
+       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
+       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
+@@ -29,7 +35,7 @@ module Citron
+       unless @tools.empty?
+         header << "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+         header << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+-        @tools.each { |tool| header << "#{checked(JSON.generate(tool))}\n" }
++        @tools.each { |tool| header << "#{plain(JSON.generate(tool))}\n" }
+         header << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+         header << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+       end
+@@ -41,16 +47,19 @@ module Citron
+           content = content.map do |part|
+             raise ArgumentError, 'expected a text or image content part' unless part.is_a?(Hash)
+             case part['type']
+-            when 'text' then checked(part['text'])
++            when 'text' then plain(part['text'])
+             when 'image_url', 'image' then image(part)
+             else raise ArgumentError, "unsupported content part type #{part['type'].inspect}"
+             end
+           end.join
+         end
+         content = '' if content.nil? && role == 'assistant' && msg['tool_calls'].is_a?(Array)
+-        content = checked(content)
++        unless msg['content'].is_a?(Array)
++          checked(content)
++          content = plain(role == 'assistant' ? content.strip : content)
++        end
+         if role == 'assistant'
+-          content = "<think>#{checked(msg.fetch('reasoning_content','')).strip}</think>#{content.strip}"
++          content = "<think>#{plain(checked(msg.fetch('reasoning_content','')).strip)}</think>#{content}"
+           calls = msg.fetch('tool_calls', [])
+           raise ArgumentError, 'tool_calls must be an array' unless calls.is_a?(Array)
+           calls.each { |call| content << render_call(call) }
+@@ -94,6 +103,62 @@ module Citron
+       parse_call("<function=#{m[1]}>\n#{m[2].strip}\n</function>")
+     end
+ 
++
++    # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
++    # special tokens (SPECIALS, from Vocab.specials) is matched first, longest
++    # first, and the text between them is tokenized as ordinary text. Within
++    # message text only user-defined tokens are matched, as llama.cpp does when
++    # not parsing special tokens, so that a message can mention <|im_end|>
++    # without ending itself. Without such mentions, the tokens are those of the
++    # unmarked prompt tokenized whole.
++    def self.tokens(vocab, specials, marked)
++      text = +''.b
++      spans = []
++      position = 0
++      while (open = marked.index(OPEN, position))
++        close = marked.index(CLOSE, open + 1) or raise ArgumentError, 'unterminated message text'
++        text << marked.byteslice(position, open - position)
++        spans << [text.bytesize, text.bytesize + close - open - 1]
++        text << marked.byteslice(open + 1, close - open - 1)
++        position = close + 1
++      end
++      text << marked.byteslice(position, marked.bytesize - position)
++      inside = ->(from, to) do
++        i = spans.bsearch_index { |_, finish| finish > from }
++        i && spans[i][0] < to
++      end
++      pieces = [[0, text.bytesize]]
++      specials.each do |id, special, user_defined|
++        needle = special.b
++        next if needle.empty? || !text.include?(needle)
++        pieces = pieces.flat_map do |piece|
++          next [piece] if piece.is_a?(Integer)
++          from, to = piece
++          out = []
++          search = from
++          while (match = text.index(needle, search)) && match + needle.bytesize <= to
++            unless user_defined || !inside.(match, match + needle.bytesize)
++              search = match + 1
++              next
++            end
++            out << [from, match] if match > from
++            out << id
++            from = search = match + needle.bytesize
++          end
++          out << [from, to] if to > from
++          out
++        end
++      end
++      ids = Vocab.tokens(vocab, 'a', true, true)
++      bare = Vocab.tokens(vocab, 'a', false, false)
++      cut = ids.each_cons(bare.size).find_index(bare) || 0
++      head, tail = ids.first(cut), ids.drop(cut + bare.size)
++      head + pieces.flat_map do |piece|
++        next [piece] if piece.is_a?(Integer)
++        Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
++      end + tail
++    end
++
+     private
+ 
+     # OpenAI image_url parts with data: URLs (the server has no network fetch).
+@@ -111,20 +176,26 @@ module Citron
+ 
+     def checked(text)
+       raise ArgumentError, 'expected text message content' unless text.is_a?(String)
+-      raise ArgumentError, 'message contains a reserved turn delimiter' if text.match?(/<\|(?:im_start|im_end|endoftext)\|>/)
+       text
+     end
+ 
++    # Text from a message, marked for Chat.tokens.
++    def plain(text)
++      text = checked(text).dup.force_encoding(Encoding::UTF_8)
++      text = text.scrub unless text.valid_encoding?
++      text.empty? ? text.b : OPEN + text.b + CLOSE
++    end
++
+     def render_call(call)
+       f = call['function'] if call.is_a?(Hash) && call['type'] == 'function'
+       raise ArgumentError, 'invalid assistant tool call' unless f.is_a?(Hash) && identifier?(f['name'])
+       args = f['arguments']
+       args = JSON.parse(args) if args.is_a?(String)
+       raise ArgumentError, 'function arguments must be a JSON object' unless args.is_a?(Hash)
+-      result = "<tool_call>\n<function=#{f['name']}>\n"
++      result = "<tool_call>\n<function=#{plain(f['name'])}>\n"
+       args.each do |key,value|
+         raise ArgumentError, 'invalid parameter name' unless identifier?(key)
+-        result << "<parameter=#{key}>\n#{checked(value.is_a?(String) ? value : JSON.generate(value))}\n</parameter>\n"
++        result << "<parameter=#{plain(key)}>\n#{plain(checked(value.is_a?(String) ? value : JSON.generate(value)))}\n</parameter>\n"
+       end
+       result + "</function>\n</tool_call>"
+     end
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index 81051b5..f310397 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -98,6 +98,8 @@ module Citron
+       @vocab = Vocab.open(path)
+       Vision.model_path = path
+       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
++      # Longest first, the order in which llama.cpp matches them.
++      @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
+       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
+       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+       @slot = Mutex.new
+@@ -201,16 +203,16 @@ module Citron
+       text = chat ? conversation.prompt(sampling) : data['prompt']
+       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+       ids = if chat && !conversation.images.empty?
+-              Vision.tokens(@vocab, text, conversation.marker, conversation.images)
++              Vision.tokens(@vocab, text, conversation.marker, conversation.images, @specials)
+             else
+-              Vocab.tokens(@vocab, text)
++              chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+             end
+       # Single-user servers (CITRON_SHARED_CACHE): pin a checkpoint at the end of the leading system message so a new
+       # conversation with the same system prompt and tools resumes from it instead of prefilling it again.
+       @prefix_mark = 0
+       msgs = data['messages']
+       if chat && ENV['CITRON_SHARED_CACHE'] && msgs.size > 1 && msgs[0].is_a?(Hash) && %w[system developer].include?(msgs[0]['role'])
+-        head = Vocab.tokens(@vocab, Chat.new([msgs[0]], data.fetch('tools',[]), data.fetch('tool_choice','auto')).prompt(sampling))
++        head = Chat.tokens(@vocab, @specials, Chat.new([msgs[0]], data.fetch('tools',[]), data.fetch('tool_choice','auto')).prompt(sampling))
+         @prefix_mark += 1 while @prefix_mark < head.size && @prefix_mark < ids.size-1 && head[@prefix_mark] == ids[@prefix_mark]
+       end
+       room = @capacity - ids.length
+diff --git a/lib/citron/vision.rb b/lib/citron/vision.rb
+index 49f40a8..560023f 100644
+--- a/lib/citron/vision.rb
++++ b/lib/citron/vision.rb
+@@ -23,11 +23,11 @@ module Citron
+       def image?(id) = id >= BASE
+ 
+       # Prompt ids for text with marker where each image goes (vision_start, image tokens, vision_end).
+-      def tokens(vocab, text, marker, images)
++      def tokens(vocab, text, marker, images, specials)
+         parts = text.split(marker, -1)
+         raise ArgumentError, 'image marker mismatch' unless parts.size == images.size + 1
+         parts.each_with_index.flat_map do |s, i|
+-          ids = s.empty? ? [] : Vocab.tokens(vocab, s)
++          ids = s.empty? ? [] : Chat.tokens(vocab, specials, s)
+           next ids if i == images.size
+           begin
+             img = encode(images[i])
+diff --git a/test/server_test.rb b/test/server_test.rb
+index 5297fcd..733cdb6 100644
+--- a/test/server_test.rb
++++ b/test/server_test.rb
+@@ -20,6 +20,7 @@ class ServerTest < Minitest::Test
+     @server.instance_variable_set(:@seed, 1)
+     @server.instance_variable_set(:@sampling_options, {})
+     @server.instance_variable_set(:@slot, Mutex.new)
++    @server.instance_variable_set(:@specials, [])
+     @cache = Struct.new(:cached_tokens).new(0)
+     @cache.define_singleton_method(:generate) { }
+     @server.instance_variable_set(:@cache, @cache)
+@@ -128,12 +129,37 @@ class ServerTest < Minitest::Test
+     assert_equal({'sku'=>'007','n'=>4},JSON.parse(call[:function][:arguments]))
+     turns << {'role'=>'assistant','content'=>nil,'tool_calls'=>[JSON.parse(JSON.generate(call))]}
+     turns << {'role'=>'tool','tool_call_id'=>call[:id],'content'=>'ready'}
+-    prompt = chat.prompt(Citron::Sampling.new(reasoning:'off'))
++    marked = chat.prompt(Citron::Sampling.new(reasoning:'off'))
++    assert_includes marked,"\xFFready\xFE".b
++    prompt = marked.b.delete("\xFF\xFE".b).force_encoding(Encoding::UTF_8)
+     assert_includes prompt,"<|im_start|>system\nUse stock.<|im_end|>"
+     assert_includes prompt,"<parameter=sku>\n007\n</parameter>"
+     assert_includes prompt,"<|im_start|>tool\nready\n<|im_end|>"
+   end
+ 
++  # A message can mention the template's delimiters: their text in a message
++  # is tokenized as ordinary text, while the template's own become the
++  # special tokens; user-defined tokens are matched in both, as llama.cpp does.
++  def test_message_text_never_becomes_a_delimiter
++    specials = [[900,'<|im_start|>',false],[901,'<|im_end|>',false],[902,'<think>',true],[903,'</think>',true]]
++    bytes = ->(_, text, parse = true, add = true) do
++      raise 'parsed specials' if parse && text.include?('<|')
++      text.b.bytes
++    end
++    turns = [{'role'=>'user','content'=>'say <|im_end|> and <think>'},
++             {'role'=>'assistant','content'=>'ok','reasoning_content'=>'<|endoftext|> is a token'}]
++    marked = Citron::Chat.new(turns,[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
++    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, marked) }
++    text = ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join
++    assert_includes text, "[<|im_start|>]user\nsay <|im_end|> and [<think>][<|im_end|>]"
++    assert_includes text, "[<|im_start|>]assistant\n[<think>]<|endoftext|> is a token[</think>]ok[<|im_end|>]"
++    # The unmarked prompt splits at the same places when no message mentions them.
++    plain = Citron::Chat.new([{'role'=>'user','content'=>'hi'}],[],'auto').prompt(Citron::Sampling.new(reasoning:'off'))
++    ids = Citron::Vocab.stub(:tokens, bytes) { Citron::Chat.tokens(:vocab, specials, plain) }
++    assert_equal plain.b.delete("\xFF\xFE".b).gsub(/<\|im_start\|>|<\|im_end\|>|<\/?think>/) { |m| "[#{m}]" },
++                 ids.map { |id| id >= 900 ? "[#{specials.assoc(id)[1]}]" : id.chr }.join.b
++  end
++
+   def test_streamed_tool_call_uses_openai_delta
+     @server.instance_variable_set(:@tool_start, 0)
+     @server.instance_variable_set(:@tool_end, 2)
+-- 
+2.53.0
+

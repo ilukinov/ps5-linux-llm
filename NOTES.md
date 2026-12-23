@@ -193,3 +193,49 @@ layers use a 2048-token sliding window and there are 2 KV heads). llama.cpp pars
   reasoning. Verifying a block costs the PS5 GPU nearly as much as decoding it token by token for this dense model. The
   2-bit model needed three turns for the same CAD task (it invented build123d functions) and made a worse design.
   Not kept.
+
+## Upstream check and the RDNA2 fork (2026-12-21)
+
+Upstream Citron is now **Citri** (Ruby gems, one engine per model and GPU; the server moved into a core gem, so our
+`server.rb` patches no longer rebase onto it). One fix was ported: message text is tokenized as text (upstream `3b5115c`,
+patch `citron/0011`), so a message mentioning `<|im_end|>` or `<think>` is no longer rejected or read as control tokens.
+
+**MakerViking/citron `rdna2-6900xt`** (RX 6900 XT, the same GPU generation as the PS5's; based on the same `1dae5ce`):
+dot-product kernels instead of WMMA, DFlash2 drafting together with prompt lookup, sampling changes without a graph
+rebuild, a GPU vision encoder. Built on the PS5 as `~/citron-mv` branch `ps5` (patches `citron-rdna2/0001-0004`,
+`JOBS=4 rake`, needs `libwebp-dev` and `pkg-config`).
+
+- Needed: rank the iGPU and use the arena in place (as `citron/0001`), `MADV_RANDOM` on the mapped weights (without it a
+  19k-token prompt read swung 94-625 tok/s), `CITRON_PREFETCH=0` (its Infinity Cache prefetch costs ~5% here), accept the
+  IQ4_NL token embeddings of UD-IQ2_XXS in the drafter, and a drafter with its own head (`citron-rdna2/add-head.py`, then
+  `llama-quantize` with a Q6_K `output.weight`): the fork's drafter cannot use the model's Q5_K head.
+- Speed vs upstream Citron with our patches (Swift, sampled unless noted): new code 145-156 (159 greedy) vs 101, edits 243
+  vs 206, prose ~90 vs ~97, 19k-token prompt ~620 vs 390-516 tok/s, short-prompt first token ~0.2-0.5 s slower. think.py
+  at `xhigh`, 12 runs: 10/12 both, 194 s vs 230 s (~134 vs ~105 tok/s).
+- Memory: 128k plus the drafter fits, but the output head the fork builds for a new sampling setting then fails to
+  allocate (Vulkan -2, HTTP 500), so the profile `citron-rdna2` uses 112k (114688). The GPU image encoder (BF16 mmproj,
+  899 MiB arena) does not fit: RADV reports two heaps with separate budgets (557 MiB and 1.09 GiB left at 96k plus the
+  drafter) and the VRAM carve-out is 512 MiB. Images use the CPU encoder with the Q8_0 mmproj, loaded only for an encode
+  and capped at 1024 tokens: small image 6 s, full screenshot 24 s (70 s at the fork's 2116), repeat 2 s, lowest free
+  memory 688 MB.
+- **Do not let GPU allocations spill past the heap budgets.** A fallback that did so caused a global out-of-memory and
+  hard-hung the console (power cycle needed); it was reverted.
+- Thinking cap (patch 0003, a port of `citron/0010`) is on at 12288 tokens: at `xhigh` without it, the model planned an
+  entire task for the whole 32768-token reply limit. When the cut falls inside a DFlash2 round, the resume can fall back to
+  the last checkpoint (seen: 346 of 389 tokens re-read).
+- Patch 0004: after the cap, the model once wrote a tool call as text with a stray `</parameter>` and `<` between
+  parameters; `salvage_call` now rebuilds the call from the parameters it finds (test `ps5/salvage_test.rb`).
+
+**Autonomous agent runs** (Pi in print mode, `pi-soak`): write `TODO.md` for a small SQL engine in Python (lexer, parser,
+SELECT with joins, grouping and NULL semantics, UPDATE/DELETE, JSON persistence, a REPL, differential tests against
+`sqlite3`), then implement, test and commit each step unattended.
+
+| run | result |
+|---|---|
+| `xhigh`, no cap | stopped after 4 min: one reply thought for all 32768 tokens, no file written |
+| `high` | 29 min: 13/13 steps, 15 commits, 185 tests pass, ~2700 lines; 113 tok/s writing, 456 reading; lowest free 746 MB |
+| `xhigh` + cap | stopped after 3 min: tool call written as text with stray fragments (fixed by patch 0004) |
+| `xhigh` + cap + 0004 | 22 min: 14/14 steps, 13 commits, 143 tests pass, ~2900 lines; 109 tok/s writing, 481 reading; cap hit twice |
+
+No server errors in any run. `citron-rdna2` is now the default profile; `llama-profile citron-swift` (or `ps5 ai
+citron-swift`) goes back to upstream Citron at 128k without a drafter.

@@ -1,0 +1,240 @@
+From b6ac31e34a78755329973a699be9c76b9507e06c Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Mon, 21 Dec 2026 13:46:57 -0700
+Subject: [PATCH 1/2] ps5: run on the PS5 (Oberon iGPU, unified memory) with
+ our server options
+
+- CITRON_ANY_AMD ranks the integrated GPU as usable; CITRON_UMA takes the
+  GPU-fast memory type for the arena and uses it in place (no second copy).
+- MADV_RANDOM on the mapped embedding tables: without it each row fault read a
+  64 MiB read-ahead window from the USB SSD; 19k-token prefill swung 94-625 tok/s.
+- DFlash2 drafter accepts IQ4_NL target embeddings (UD-IQ2_XXS); ggml decodes
+  the rows on the CPU. The drafter must carry its own Q8_0 output head.
+- CITRON_SHARED_CACHE: one shared session, pinned checkpoint at the end of the
+  system prompt (kept through checkpoint thinning).
+- WEBrick RequestTimeout 3600: a parallel agent request waits its turn.
+- Recover a tool call the model wrote as text (Chat#salvage_call).
+---
+ lib/citron/chat.rb         |  9 +++++++++
+ lib/citron/draft_graph.rb  |  2 +-
+ lib/citron/prompt_cache.rb |  7 +++++--
+ lib/citron/server.rb       | 21 ++++++++++++++++++---
+ src/compute.c              | 26 ++++++++++++++++++++------
+ src/weights.c              |  5 ++++-
+ 6 files changed, 57 insertions(+), 13 deletions(-)
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index f9a8365..66bfc0e 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -150,6 +150,15 @@ module Citron
+       {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: match[1], arguments: JSON.generate(args)}}
+     end
+ 
++    # ps5: a low-bit model sometimes writes a call as text: no <tool_call> token, and "<bash>" for "<function=bash>".
++    # Recover one when the reply ends with it and it names a known tool.
++    def salvage_call(text)
++      tail = text[-65536..] || text
++      m = /<(?:function=)?([A-Za-z0-9_.:-]+)>\s*((?:<parameter=[^>\n]+>.*?<\/parameter>\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
++      return unless m && @schemas[m[1]]
++      parse_call("<function=#{m[1]}>\n#{m[2].strip}\n</function>")
++    end
++
+     private
+ 
+     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
+diff --git a/lib/citron/draft_graph.rb b/lib/citron/draft_graph.rb
+index 8b73d8f..68eff89 100644
+--- a/lib/citron/draft_graph.rb
++++ b/lib/citron/draft_graph.rb
+@@ -229,7 +229,7 @@ module Citron
+         raise "unsupported draft tensor #{name}: #{t.dims} #{t.type}" unless t.dims==dims && formats.include?(t.type)
+       end
+       core = %w[Q8_0]
+-      check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 F16 F32])
++      check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 F16 F32 IQ4_NL]) # ps5: IQ4_NL from UD-IQ2_XXS; rows are decoded by ggml on the CPU
+       check.call('fc.weight',[10240,2048],core)
+       check.call('output.weight',[2048,@vocab],MATRIX_FORMAT.keys)
+       %w[enc.output_norm output_norm].each { |name| check.call(name+'.weight',[2048],%w[F32]) }
+diff --git a/lib/citron/prompt_cache.rb b/lib/citron/prompt_cache.rb
+index d373408..6725ec3 100644
+--- a/lib/citron/prompt_cache.rb
++++ b/lib/citron/prompt_cache.rb
+@@ -154,7 +154,8 @@ module Citron
+     # Every target prefill gets the whole list as media: (empty for text, which
+     # is the engine's default). Decode calls (step, DFlash2) take no media: they
+     # use the layout the last prefill adopted.
+-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, media: [], embed: nil, &emit)
++    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, media: [], embed: nil, prefix: 0, &emit)
++      @pinned = prefix if prefix.positive?
+       sampling = sampling.for_generation(@vocab, ids)
+       bind(sampling)
+       boundary = ids.size - 1
+@@ -195,7 +196,7 @@ module Citron
+       @drafter&.flush_injection
+       while @target.position < boundary
+         pos = @target.position
+-        stop = [boundary, (pos / SPACING + 1) * SPACING].min
++        stop = [boundary, (pos / SPACING + 1) * SPACING, (prefix if prefix > pos)].compact.min
+         if @drafter && stop-pos > 2048
+           # Everything before this suffix falls out of the drafter's sliding window.
+           @drafter.rewind(nil)
+@@ -430,6 +431,8 @@ module Citron
+ 
+     def checkpoint(position)
+       survivors = PromptCache.thin_checkpoints(@checkpoints.keys,position)
++      # ps5 (CITRON_SHARED_CACHE): the checkpoint at the end of the system prompt is never thinned
++      survivors << @pinned if @pinned && @checkpoints.key?(@pinned)
+       kept = @checkpoints.select { |n,_| survivors.include?(n) }
+       bytes = state_bytes
+       if bytes > @budget
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index 6a43973..4824390 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -142,7 +142,7 @@ module Citron
+     end
+ 
+     def http(host, port, ui)
+-      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
++      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [], RequestTimeout: 3600, # ps5: parallel agent requests wait their turn
+         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
+           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
+       %w[/v1 /props /slots /health /tools].each do |prefix|
+@@ -270,6 +270,14 @@ module Citron
+         conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: @vision)
+         ids, media = conversation.encode(sampling, @vocab, @specials)
+         images = conversation.images
++        # ps5 (CITRON_SHARED_CACHE, single user): pin a checkpoint at the end of the leading system message, so a new
++        # conversation with the same system prompt and tools resumes from it instead of prefilling it again.
++        @prefix_mark = 0
++        msgs = data['messages']
++        if ENV['CITRON_SHARED_CACHE'] && msgs.size > 1 && msgs[0].is_a?(Hash) && %w[system developer].include?(msgs[0]['role'])
++          head, = Chat.new([msgs[0]], data.fetch('tools',[]), data.fetch('tool_choice','auto'), vision: @vision).encode(sampling, @vocab, @specials)
++          @prefix_mark += 1 while @prefix_mark < head.size && @prefix_mark < ids.size-1 && head[@prefix_mark] == ids[@prefix_mark]
++        end
+       else
+         text = data['prompt']
+         raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+@@ -300,6 +308,7 @@ module Citron
+       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: @name, created: Time.now.to_i,
+               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
+       cache_key = data.fetch('prompt_cache_key',conversation_id)
++      cache_key = nil if ENV['CITRON_SHARED_CACHE']
+       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
+       reuse = data.fetch('cache_prompt',true)
+       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
+@@ -387,14 +396,15 @@ module Citron
+ 
+     def run_completion(timings, ids, media, images, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+       field = thinking ? :reasoning_content : :content
+-      emit = proc { |s| yield field,s }
++      text = +''
++      emit = proc { |s| text << s if field == :content; yield field,s }
+       output = Output.new(stops, &emit)
+       call_bytes = nil
+       calls = 0
+       reason = catch(:stop) do
+         embed = ->(i) { image_embeddings(images.fetch(i)) }
+         @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+-                        media: media, embed: embed) do |id|
++                        media: media, embed: embed, prefix: @prefix_mark || 0) do |id|
+           timings.record_token
+           if call_bytes && id == @tool_end
+             body = call_bytes.force_encoding('UTF-8').scrub
+@@ -422,6 +432,11 @@ module Citron
+         end
+         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
+         output.finish
++        if calls.zero? && conversation && !conversation.tools.empty? && (call = conversation.salvage_call(text))
++          warn 'citron: recovered a tool call written as text'
++          yield :tool_calls, [call.merge(index: 0)]
++          calls = 1
++        end
+         if timings.predicted_n == limit
+           'length'
+         elsif calls.positive?
+diff --git a/src/compute.c b/src/compute.c
+index 9641beb..0fc66bc 100644
+--- a/src/compute.c
++++ b/src/compute.c
+@@ -62,8 +62,10 @@ void citron_free(Compute *c) {
+         }
+         if (!c->borrows_local) vkDestroyBuffer(c->device, c->local_buffer, NULL);
+         vkFreeMemory(c->device, c->local_memory, NULL);
+-        vkDestroyBuffer(c->device, c->buffer, NULL);
+-        vkFreeMemory(c->device, c->memory, NULL);
++        if (c->memory != c->local_memory) {
++            vkDestroyBuffer(c->device, c->buffer, NULL);
++            vkFreeMemory(c->device, c->memory, NULL);
++        }
+         if (c->owns_device) vkDestroyDevice(c->device, NULL);
+     }
+     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
+@@ -154,7 +156,8 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
+         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
+         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
+         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
+-        int score=2*cached + !local;
++        // ps5: on unified memory the arena is used in place, so take the GPU-fast type
++        int score=getenv("CITRON_UMA") ? local : 2*cached + !local;
+         if (score>best) { i=j; best=score; }
+     }
+     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+@@ -187,7 +190,7 @@ static int rdna3(const VkPhysicalDeviceProperties *props) {
+  * index must name an AMD GPU. */
+ static int device_rank(const VkPhysicalDeviceProperties *props) {
+     if (props->vendorID != 0x1002) return 0;
+-    if (props->deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 1;
++    if (props->deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return getenv("CITRON_ANY_AMD") ? 2 : 1;
+     if (strstr(props->deviceName, "7900 XTX")) return 4;
+     return rdna3(props) ? 3 : 2;
+ }
+@@ -573,6 +576,15 @@ int citron_upload_region(Compute *c, Compute *owner, uint32_t offset) {
+             return VK_ERROR_INITIALIZATION_FAILED;
+         c->local_buffer = owner->local_buffer;
+         c->borrows_local = 1;
++    } else if (getenv("CITRON_UMA")) {
++        // ps5: unified memory, use the host-visible arena in place instead of a second full-size copy
++        c->local_buffer = c->buffer;
++        c->local_memory = c->memory;
++        VkDescriptorBufferInfo db = {c->local_buffer, 0, c->bytes};
++        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
++        vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
++        return VK_SUCCESS;
+     } else {
+         CHECK(allocate_local(c));
+     }
+@@ -634,8 +646,10 @@ int citron_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
+             if (!(spans[i].device>>32))
+                 memcpy((char *)c->mapped+spans[i].host,(char *)mapped+spans[i].device,spans[i].bytes);
+     vkUnmapMemory(c->device,allocation);
+-    vkDestroyBuffer(c->device,upload,NULL);
+-    vkFreeMemory(c->device,allocation,NULL);
++    if (allocation!=c->local_memory) {
++        vkDestroyBuffer(c->device,upload,NULL);
++        vkFreeMemory(c->device,allocation,NULL);
++    }
+     if (rc==VK_SUCCESS && c->host_table_bytes) {
+         VkDescriptorBufferInfo db={c->buffer,0,bytes+c->host_table_bytes};
+         VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=c->set,.dstBinding=1,
+diff --git a/src/weights.c b/src/weights.c
+index ddfac43..4dd4be9 100644
+--- a/src/weights.c
++++ b/src/weights.c
+@@ -23,7 +23,10 @@ void citron_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count)
+ // File-backed embedding rows share the OS page cache with the model loader.
+ void *citron_map_weights(int fd, size_t bytes) {
+     void *base = mmap(NULL, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+-    return base == MAP_FAILED ? NULL : base;
++    if (base == MAP_FAILED) return NULL;
++    // ps5: rows are gathered at random; without this each fault reads a whole read-ahead window (64 MiB on the T7)
++    madvise(base, bytes, MADV_RANDOM);
++    return base;
+ }
+ 
+ // Also called from the GC's free function, so it waits only on the worker,
+-- 
+2.53.0
+
