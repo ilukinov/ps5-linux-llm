@@ -239,3 +239,23 @@ SELECT with joins, grouping and NULL semantics, UPDATE/DELETE, JSON persistence,
 
 No server errors in any run. `citron-rdna2` is now the default profile; `llama-profile citron-swift` (or `ps5 ai
 citron-swift`) goes back to upstream Citron at 128k without a drafter.
+
+## Dec 23-24: DFlash2 tuning, Glimmer by thinking level, Dory2.0-4B
+
+- Patch `citron-rdna2/0005`: `CITRON_DFLASH2_CONFIDENCE` (draft cutoff), `CITRON_DFLASH2_PLAIN_COST` (cost of a plain
+  decode step used in the draft/no-draft guess), `CITRON_DFLASH2_MARGIN` (fallback margin) and `CITRON_DFLASH2_STATS=1`
+  (per-round log). A sweep found nothing better than the defaults, which stay unchanged.
+- SQL-engine task (`pi-soak`) scored with 53 queries/DML checked against `sqlite3` plus 9 error cases and save/load:
+
+| run | score | time |
+|---|---|---|
+| Glimmer `low` | 47 | 12 min |
+| Glimmer `medium` | 48 | 19 min |
+| Glimmer `high` | **52** | 52 min |
+| Glimmer `xhigh` | 50 | ~85 min |
+| Qwen4-35B `high` | 46 | |
+| Qwen4-35B `xhigh` | 49 | |
+| Dory2.0-4B (see `dory/`) | 0 | 62 min |
+
+- The ISTA GSQ-RCO IQ3_XXS of Glimmer runs at the same ~20 tok/s as the unsloth UD-IQ3_XXS.
+- Dory2.0-4B: Vulkan patch for rectangular gated delta net, 2.1-2.2x faster; details in `dory/README.md`.

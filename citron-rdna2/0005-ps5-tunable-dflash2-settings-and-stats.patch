@@ -1,0 +1,63 @@
+From 8b5a6d19ff43b9bf2015ff226bf622179890791c Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Wed, 23 Dec 2026 22:24:20 -0700
+Subject: [PATCH] ps5: tunable DFlash2 cutoff, plain-cost guess and fallback
+ margin; stats log
+
+CITRON_DFLASH2_CONFIDENCE (0.35), CITRON_DFLASH2_PLAIN_COST (0.72),
+CITRON_DFLASH2_MARGIN (0.92); defaults unchanged. CITRON_DFLASH2_STATS=1 logs
+rounds, accepted drafts, plain steps and fallbacks per request. A sweep on the
+PS5 (code, story, explanation, edit; sampled) found no setting better than the
+defaults within noise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/citron/dflash2.rb      |  4 ++--
+ lib/citron/prompt_cache.rb | 10 ++++++++--
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/lib/citron/dflash2.rb b/lib/citron/dflash2.rb
+index f406766..8520578 100644
+--- a/lib/citron/dflash2.rb
++++ b/lib/citron/dflash2.rb
+@@ -95,14 +95,14 @@ module Citron
+       # One decode step relative to a width-one round (drafting plus one
+       # verified row) on the 6900 XT: 6.97 ms against 9.7 ms. Measured plain
+       # steps replace it.
+-      PLAIN_RELATIVE_COST = 0.72
++      PLAIN_RELATIVE_COST = Float(ENV.fetch('CITRON_DFLASH2_PLAIN_COST','0.72'))  # ps5: tunable
+       WARMUP = 12
+       # Plain fallback: compare the drafting rate (an EMA over rounds) with the
+       # plain rate after FALLBACK_ROUNDS rounds; switch for a run of plain steps
+       # that doubles while probes keep losing, and probe PROBE rounds after each.
+       FALLBACK_ROUNDS = 24
+       RATE_ALPHA = 0.05
+-      MARGIN = 0.92
++      MARGIN = Float(ENV.fetch('CITRON_DFLASH2_MARGIN','0.92'))  # ps5: tunable
+       PROBE = 16
+       MIN_PLAIN = 16
+       MAX_PLAIN = 256
+diff --git a/lib/citron/prompt_cache.rb b/lib/citron/prompt_cache.rb
+index 6725ec3..3edf78f 100644
+--- a/lib/citron/prompt_cache.rb
++++ b/lib/citron/prompt_cache.rb
+@@ -245,8 +245,14 @@ module Citron
+                    end
+         # The whole prompt, cached prefix included, is the lookup history.
+         lookup = DFlash2::LookupWindow.new(Lookup.new(ids)) if @use_lookup
+-        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,lookup:lookup,&emit)
++        # ps5: CITRON_DFLASH2_CONFIDENCE tunes the cutoff (the sampled window uses it only while warming up).
++        result = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
++                       Random.new(seed ^ 0x85ebca6b),Float(ENV.fetch('CITRON_DFLASH2_CONFIDENCE','0.35')),adaptive,lookup:lookup,&emit)
++        if ENV['CITRON_DFLASH2_STATS'] && result
++          rounds,emitted,proposed,accepted,elapsed,plain_steps, = result
++          warn "dflash2: #{emitted} tokens, #{rounds} rounds, #{accepted}/#{proposed} accepted, #{plain_steps} plain steps" \
++               "#{adaptive.respond_to?(:fallbacks) ? ", #{adaptive.fallbacks} fallbacks" : ''}"
++        end
+       else
+         limit.times do |i|
+           break if Vocab.eog?(@vocab,token)
+-- 
+2.53.0
+
