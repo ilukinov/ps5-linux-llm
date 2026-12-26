@@ -1,0 +1,108 @@
+From 7f98aeb7e45faca47c7e9683fbef7389b7b71868 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Thu, 24 Dec 2026 21:52:37 -0700
+Subject: [PATCH] ps5: recover a call cut before </parameter>; end the thought
+ on <tool_call> or a stop inside it
+
+Seen in Flip Beat runs: at xhigh a text call stopped after its last value
+with no closing tags; at high the model stopped inside the thought after
+writing only </parameter></function>. salvage_call takes unclosed: when the
+reply was not cut off; a <tool_call> token in the thought ends it (as
+ollama#15022 does); a stop inside the thought with tools on is closed and
+resumed like the budget case. Test: ps5/salvage_test.rb.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/citron/chat.rb   | 10 ++++++----
+ lib/citron/server.rb | 11 +++++++----
+ ps5/salvage_test.rb  | 12 +++++++++++-
+ 3 files changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index bdb4701..a24bdc2 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -151,13 +151,15 @@ module Citron
+     end
+ 
+     # ps5: a low-bit model sometimes writes a call as text: no <tool_call> token, and "<bash>" for "<function=bash>".
+-    # Recover one when the reply ends with it and it names a known tool.
+-    def salvage_call(text)
++    # Recover one when the reply ends with it and it names a known tool. With unclosed, the last parameter may
++    # lack </parameter> (seen: the model stopped right after the value); pass it only when the reply was not cut off.
++    def salvage_call(text, unclosed: false)
+       tail = text[-65536..] || text
+-      m = /<(?:function=)?([A-Za-z0-9_.:-]+)>\s*((?:<parameter=[^>\n]+>.*?<\/parameter>\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
++      open = unclosed ? '|(?:(?!<\/(?:parameter|function)>).)*\z' : ''
++      m = /<(?:function=)?([A-Za-z0-9_.:-]+)>\s*((?:<parameter=[^>\n]+>(?:.*?<\/parameter>#{open})\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
+       return unless m && @schemas[m[1]]
+       # Rebuild from the parameters found, skipping stray fragments between them (seen: "</parameter>\n<\n</parameter>").
+-      params = m[2].scan(/<parameter=([^>\n]+)>\n?(.*?)\n?<\/parameter>/m).map { |k, v| "<parameter=#{k}>\n#{v}\n</parameter>" }
++      params = m[2].scan(/<parameter=([^>\n]+)>\n?(.*?)(?:\n?<\/parameter>|\s*\z)/m).map { |k, v| "<parameter=#{k}>\n#{v}\n</parameter>" }
+       parse_call("<function=#{m[1]}>\n#{params.join("\n")}\n</function>")
+     end
+ 
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index 7c22e74..0fecfa1 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -422,8 +422,9 @@ module Citron
+             call_bytes = nil
+           elsif call_bytes
+             call_bytes << Vocab.piece(@vocab,id)
+-          elsif id == @tool_start && !thinking && conversation && !conversation.tools.empty?
++          elsif id == @tool_start && conversation && !conversation.tools.empty?
+             output.finish
++            field, thinking = :content, false # ps5: a call started inside the thought ends it
+             output = Output.new(stops, &emit)
+             call_bytes = +''.b
+           elsif thinking && id == @end_thinking
+@@ -440,12 +441,14 @@ module Citron
+         over = catch(:think_budget) do
+           @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                           media: media, embed: embed, prefix: @prefix_mark || 0, &handle)
+-          false
++          # ps5: seen at high: the model stops inside the thought, believing it made a call; close it and resume
++          thinking && conversation && !conversation.tools.empty? && timings.predicted_n < limit ? :stopped : false
+         end
+         cached = @cache.cached_tokens
+         if over
+           note = "\n\nI am out of thinking time. In my reply I will first write down my plan and the numbers I have worked out, so I do not lose them, and then make only the next single step.\n"
+-          warn "citron: thinking budget of #{budget} tokens reached; closing the thought"
++          warn(over == :stopped ? 'citron: reply stopped inside the thought; closing it' :
++                                  "citron: thinking budget of #{budget} tokens reached; closing the thought")
+           throw :stop, 'stop' unless output.write(note)
+           output.finish
+           field, thinking = :content, false
+@@ -462,7 +465,7 @@ module Citron
+         end
+         throw :stop, 'stop' if call_bytes && !output.write('<tool_call>'.b + call_bytes)
+         output.finish
+-        if calls.zero? && conversation && !conversation.tools.empty? && (call = conversation.salvage_call(text))
++        if calls.zero? && conversation && !conversation.tools.empty? && (call = conversation.salvage_call(text, unclosed: timings.predicted_n < limit))
+           warn 'citron: recovered a tool call written as text'
+           yield :tool_calls, [call.merge(index: 0)]
+           calls = 1
+diff --git a/ps5/salvage_test.rb b/ps5/salvage_test.rb
+index 46e30e7..4738b19 100644
+--- a/ps5/salvage_test.rb
++++ b/ps5/salvage_test.rb
+@@ -18,4 +18,14 @@ raise 'plain text salvaged' if chat.salvage_call('Use <bash> to run things.')
+ stray = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n<\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>"
+ c2 = chat.salvage_call(stray)
+ raise "stray fragment #{c2.inspect}" unless c2 && JSON.parse(c2[:function][:arguments]) == {'command' => 'ls', 'timeout' => 5}
+-puts 'salvage ok'
++# ps5 0006: last parameter without </parameter> (seen at xhigh: "<tool_call>\n<function=edit>\n<parameter=edits>\n[...]\n" then stop).
++open = "Now rewrite it:<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n"
++raise 'unclosed salvaged without the flag' if chat.salvage_call(open)
++c3 = chat.salvage_call(open, unclosed: true)
++raise "unclosed #{c3.inspect}" unless c3 && JSON.parse(c3[:function][:arguments]) == {'command' => 'ls -la'}
++c4 = chat.salvage_call("<tool_call>\n<function=bash>\n<parameter=command>\npwd\n</parameter>\n<parameter=timeout>\n5\n", unclosed: true)
++raise "unclosed second #{c4.inspect}" unless c4 && JSON.parse(c4[:function][:arguments]) == {'command' => 'pwd', 'timeout' => 5}
++raise 'mid-text salvaged (unclosed)' if chat.salvage_call("<bash>\n<parameter=command>\nls\n</parameter>\n</function>\nThen I will explain.", unclosed: true)
++raise 'bare closers salvaged' if chat.salvage_call("code\n\n</parameter>\n</function>\n", unclosed: true)
++puts 'salvage 0006 ok'
++puts %q(salvage ok)
+-- 
+2.53.0
+

@@ -1,0 +1,45 @@
+From 7a4628d6635067adb1c2ddb169e0330b904f75ad Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Thu, 24 Dec 2026 23:12:40 -0700
+Subject: [PATCH] ps5: accept a call closed with an extra </function>
+
+Seen at the end of both Flip Beat reruns: <function=browser_screenshot>
+</function></function> inside a real <tool_call>, which parse_call rejected
+and passed on as text, so Pi took it as the final answer. Test:
+ps5/salvage_test.rb.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/citron/chat.rb  | 2 +-
+ ps5/salvage_test.rb | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index a24bdc2..0939cff 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -128,7 +128,7 @@ module Citron
+     end
+ 
+     def parse_call(text)
+-      match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>\s*\z/m.match(text)
++      match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>(?:\s*<\/function>)*\s*\z/m.match(text) # ps5: extra </function> seen
+       return unless match && (properties = @schemas[match[1]])
+       args = {}
+       rest = match[2]
+diff --git a/ps5/salvage_test.rb b/ps5/salvage_test.rb
+index 4738b19..6634f63 100644
+--- a/ps5/salvage_test.rb
++++ b/ps5/salvage_test.rb
+@@ -28,4 +28,8 @@ raise "unclosed second #{c4.inspect}" unless c4 && JSON.parse(c4[:function][:arg
+ raise 'mid-text salvaged (unclosed)' if chat.salvage_call("<bash>\n<parameter=command>\nls\n</parameter>\n</function>\nThen I will explain.", unclosed: true)
+ raise 'bare closers salvaged' if chat.salvage_call("code\n\n</parameter>\n</function>\n", unclosed: true)
+ puts 'salvage 0006 ok'
++# ps5 0007: a no-argument call closed twice (seen in both Flip Beat reruns, as a real <tool_call> token).
++shot = [{'type' => 'function', 'function' => {'name' => 'browser_screenshot', 'parameters' => {'type' => 'object', 'properties' => {}}}}]
++c5 = Citron::Chat.new([{'role' => 'user', 'content' => 'hi'}], shot, 'auto').parse_call("\n<function=browser_screenshot>\n</function>\n</function>\n")
++raise "doubled closer #{c5.inspect}" unless c5 && c5[:function][:arguments] == '{}'
+ puts %q(salvage ok)
+-- 
+2.53.0
+

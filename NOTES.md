@@ -259,3 +259,22 @@ citron-swift`) goes back to upstream Citron at 128k without a drafter.
 
 - The ISTA GSQ-RCO IQ3_XXS of Glimmer runs at the same ~20 tok/s as the unsloth UD-IQ3_XXS.
 - Dory2.0-4B: Vulkan patch for rectangular gated delta net, 2.1-2.2x faster; details in `dory/README.md`.
+
+## Dec 24-26: tool-call recovery, Pi context, Glimmer has no thinking cap
+
+- Patch `citron-rdna2/0006`: Qwen sometimes ends a reply on a broken tool call, and Pi then takes the reply as the final
+  answer and stops. Seen in game-building runs at `high` and `xhigh`. The patch:
+  - recovers a text call whose last parameter has no `</parameter>`, but only when the reply was not cut off by the token
+    limit, so a half-written file is never saved;
+  - ends the thought when a `<tool_call>` token appears inside it (Ollama does the same, ollama#15022);
+  - closes and resumes a reply that stops inside the thought while tools are on, like the thinking budget does.
+- Patch `citron-rdna2/0007`: accepts a call closed with an extra `</function>` (seen as
+  `<function=browser_screenshot></function></function>`).
+- Test: `ruby ps5/salvage_test.rb` in `~/citron-mv`. With both patches the next game-building runs reached the end
+  instead of stopping after a few steps.
+- Pi's `contextWindow` must match the server's `CTX`. With 131072 against 114688, Pi compacted too late and a long
+  session failed with "prompt has 114754 tokens with a context size of 114688". README updated.
+- llama.cpp ignores `--reasoning-budget` (`LLAMA_ARG_THINK_BUDGET`) for Muse Glimmer: the budget needs thinking tags the
+  chat parser knows, and Glimmer's Harmony-style template has none it recognises. A 300-token test budget let it think
+  for all 1500 tokens, with no warning. Every Glimmer run so far was therefore uncapped. Give Pi a `maxTokens` large enough
+  for long thoughts (32768 worked; 16384 cut one reply off).

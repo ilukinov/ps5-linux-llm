@@ -127,8 +127,10 @@ with Ubuntu on it, and ~24 GB for the model. The scripts assume user `ps5` and h
      "compat": {"thinkingFormat": "chat-template", "maxTokensField": "max_tokens", "supportsDeveloperRole": false,
        "chatTemplateKwargs": {"enable_thinking": {"$var": "thinking.enabled"},
                               "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": true}}},
-     "models": [{"id": "qwen4-35b-a3b", "reasoning": true, "input": ["text", "image"], "contextWindow": 131072, "maxTokens": 32768}]}}}
+     "models": [{"id": "qwen4-35b-a3b", "reasoning": true, "input": ["text", "image"], "contextWindow": 114688, "maxTokens": 32768}]}}}
    ```
+   Set `contextWindow` to the server's `CTX` (114688 in the default profile). If it is larger, Pi compacts too late
+   and a long session ends with "prompt has N tokens with a context size of 114688".
 
 **Security:** the server has no authentication and listens on all interfaces. Keep it on a trusted LAN.
 
@@ -180,7 +182,7 @@ recent speeds, GPU, memory, CPU, fan and temperatures. Go, standard library only
 
 | path | what |
 |---|---|
-| `citron-rdna2/` | patches 0001–0004 for MakerViking's RDNA2 fork, `add-head.py` for the drafter, its benchmark and check scripts |
+| `citron-rdna2/` | patches 0001–0007 for MakerViking's RDNA2 fork, `add-head.py` for the drafter, its benchmark and check scripts |
 | `citron/` | upstream Citron patches 0001–0011, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
 | `ps5/` | systemd service and OOM drop-in, `run-llama.sh`, profiles, `llama-profile` |
 | `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`), a restart helper and the `ps5` command |
