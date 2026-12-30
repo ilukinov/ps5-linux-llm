@@ -1,0 +1,148 @@
+From 4520c77f202ad9efe95e20edf88b1272e58777c8 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Tue, 29 Dec 2026 19:06:16 -0700
+Subject: [PATCH] ps5: CITRON_TOOL_REPAIR=0 turns off the tool-call repairs
+
+On by default. Off, all five go back to the behaviour before our patches: calls
+written as text, unclosed calls, an extra </function>, a "function/" prefix,
+and a call or a stop inside the thought. For models that do not need them, for
+false positives, or to benchmark the model alone.
+Tests: ps5/salvage_test.rb and test/server_test.rb, each also with =0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lib/citron/chat.rb   |  9 +++++++--
+ lib/citron/server.rb |  4 ++--
+ ps5/salvage_test.rb  |  7 +++++++
+ test/server_test.rb  | 27 +++++++++++++++++++++++++--
+ 4 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index 998d447..5ba246a 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -11,6 +11,10 @@ module Citron
+     # template's delimiters (see Chat.tokens).
+     OPEN = "\xFF".b.freeze
+     CLOSE = "\xFE".b.freeze
++    # ps5: CITRON_TOOL_REPAIR=0 turns off every repair of a broken tool call: for a model that does not
++    # need them, for false positives (text turned into a call), or to benchmark the model alone.
++    TOOL_REPAIR = ENV['CITRON_TOOL_REPAIR'] != '0'
++
+     attr_reader :tools, :images
+ 
+     # vision is the image encoder (anything with #layout(bytes) -> [nx, ny]) or nil
+@@ -128,7 +132,7 @@ module Citron
+     end
+ 
+     def parse_call(text)
+-      match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>(?:\s*<\/function>)*\s*\z/m.match(text) # ps5: extra </function> seen
++      match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>#{'(?:\s*<\/function>)*' if TOOL_REPAIR}\s*\z/m.match(text) # ps5: extra </function> seen
+       return unless match && (name = tool_name(match[1]))
+       properties = @schemas[name]
+       args = {}
+@@ -155,6 +159,7 @@ module Citron
+     # Recover one when the reply ends with it and it names a known tool. With unclosed, the last parameter may
+     # lack </parameter> (seen: the model stopped right after the value); pass it only when the reply was not cut off.
+     def salvage_call(text, unclosed: false)
++      return unless TOOL_REPAIR
+       tail = text[-65536..] || text
+       open = unclosed ? '|(?:(?!<\/(?:parameter|function)>).)*\z' : ''
+       m = /<(?:function=)?([A-Za-z0-9_.:\/-]+)>\s*((?:<parameter=[^>\n]+>(?:.*?<\/parameter>#{open})\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
+@@ -167,7 +172,7 @@ module Citron
+     private
+ 
+     # ps5: the model wrote <function=function/write> for the tool write. Drop the prefix only when the rest is a known tool.
+-    def tool_name(name) = [name, name.sub(/\Afunctions?[\/.:]/, '')].find { |n| @schemas[n] }
++    def tool_name(name) = [name, *(name.sub(/\Afunctions?[\/.:]/, '') if TOOL_REPAIR)].find { |n| @schemas[n] }
+ 
+     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
+ 
+diff --git a/lib/citron/server.rb b/lib/citron/server.rb
+index 0fecfa1..5ebe059 100644
+--- a/lib/citron/server.rb
++++ b/lib/citron/server.rb
+@@ -422,7 +422,7 @@ module Citron
+             call_bytes = nil
+           elsif call_bytes
+             call_bytes << Vocab.piece(@vocab,id)
+-          elsif id == @tool_start && conversation && !conversation.tools.empty?
++          elsif id == @tool_start && (!thinking || Chat::TOOL_REPAIR) && conversation && !conversation.tools.empty?
+             output.finish
+             field, thinking = :content, false # ps5: a call started inside the thought ends it
+             output = Output.new(stops, &emit)
+@@ -442,7 +442,7 @@ module Citron
+           @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings,
+                           media: media, embed: embed, prefix: @prefix_mark || 0, &handle)
+           # ps5: seen at high: the model stops inside the thought, believing it made a call; close it and resume
+-          thinking && conversation && !conversation.tools.empty? && timings.predicted_n < limit ? :stopped : false
++          Chat::TOOL_REPAIR && thinking && conversation && !conversation.tools.empty? && timings.predicted_n < limit ? :stopped : false
+         end
+         cached = @cache.cached_tokens
+         if over
+diff --git a/ps5/salvage_test.rb b/ps5/salvage_test.rb
+index 87f7a00..091fbae 100644
+--- a/ps5/salvage_test.rb
++++ b/ps5/salvage_test.rb
+@@ -5,6 +5,13 @@ require_relative '../lib/citron/chat'
+ tools = [{'type' => 'function', 'function' => {'name' => 'bash', 'parameters' => {'type' => 'object',
+           'properties' => {'command' => {'type' => 'string'}, 'timeout' => {'type' => 'number'}}}}}]
+ chat = Citron::Chat.new([{'role' => 'user', 'content' => 'hi'}], tools, 'auto')
++unless Citron::Chat::TOOL_REPAIR # CITRON_TOOL_REPAIR=0 ruby ps5/salvage_test.rb
++  good = "<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>"
++  raise 'off: correct call lost' unless chat.parse_call(good)
++  raise 'off: repaired' if chat.salvage_call(good) || chat.parse_call("#{good}\n</function>") || chat.parse_call(good.sub('=bash', '=function/bash'))
++  puts 'repairs off ok'
++  exit
++end
+ bad = "Compress and continue:\n\n <bash>\n <parameter=command>\n cd /tmp && ls\n </parameter>\n </function>\n"
+ call = chat.salvage_call(bad)
+ raise "no call: #{call.inspect}" unless call && call[:function][:name] == 'bash'
+diff --git a/test/server_test.rb b/test/server_test.rb
+index 4698ffa..5e583c3 100644
+--- a/test/server_test.rb
++++ b/test/server_test.rb
+@@ -47,8 +47,8 @@ class ServerTest < Minitest::Test
+         generate = lambda do |ids, limit, timings:, sampling:, seed:, media: [], embed: nil, **, &emit|
+           @generated = [ids, media, media.each_index.map { |i| embed.(i) }]
+           yield sampling, seed, limit if block_given?
+-          timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
+-          timings.finish_prompt
++          timings&.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
++          timings&.finish_prompt
+           pieces.each_index(&emit) unless limit.zero?
+         end
+         @cache.stub(:generate, generate) do
+@@ -234,6 +234,29 @@ class ServerTest < Minitest::Test
+     assert_equal 'tool_calls',events.last.dig('choices',0,'finish_reason')
+   end
+ 
++  # ps5: run also with CITRON_TOOL_REPAIR=0, which must leave both broken replies as the model wrote them.
++  def test_tool_call_inside_the_thought
++    @server.instance_variable_set(:@reasoning, 'low')
++    @server.instance_variable_set(:@tool_start, 1)
++    @server.instance_variable_set(:@tool_end, 3)
++    tools = [{type:'function',function:{name:'lookup'}}]
++    _, body = request({messages:[{role:'user',content:'Hi'}], tools:tools}, pieces:['hmm','<tool_call>',"<function=lookup>\n</function>",'</tool_call>'])
++    choice = JSON.parse(body).dig('choices',0)
++    on = Citron::Chat::TOOL_REPAIR
++    assert_equal on ? 'tool_calls' : 'stop', choice['finish_reason']
++    assert_equal on ? 'lookup' : nil, choice.dig('message','tool_calls',0,'function','name')
++    assert_equal on ? 'hmm' : "hmm<tool_call><function=lookup>\n</function></tool_call>", choice.dig('message','reasoning_content')
++  end
++
++  def test_stop_inside_the_thought_with_tools
++    @server.instance_variable_set(:@reasoning, 'low')
++    _, body = request({messages:[{role:'user',content:'Hi'}], tools:[{type:'function',function:{name:'lookup'}}]}, pieces:['hmm'])
++    message = JSON.parse(body).dig('choices',0,'message')
++    on = Citron::Chat::TOOL_REPAIR
++    assert_equal on, message['reasoning_content'].include?('out of thinking time')
++    assert_equal on ? 'hmm' : '', message['content'].to_s
++  end
++
+   def test_ui_pre_encode_never_generates_a_continuation
+     _, body = request({messages:[{role:'user',content:'Hello'}], n_predict:0}, pieces:['unused'])
+     reply = JSON.parse(body)
+-- 
+2.53.0
+

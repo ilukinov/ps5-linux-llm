@@ -1,0 +1,81 @@
+From 3d1c7b6c84619910fde08c08417b9ec269423965 Mon Sep 17 00:00:00 2001
+From: ps5 <ps5@localhost>
+Date: Tue, 29 Dec 2026 19:03:28 -0700
+Subject: [PATCH] ps5: accept a "function/" prefix on a tool name
+
+Seen at xhigh in OpenCode: <function=function/write> inside a real
+<tool_call>. parse_call did not know the tool and passed the call on as text,
+so OpenCode took it as the final answer after 7 minutes. The prefix is dropped
+only when the rest is a known tool. Test: ps5/salvage_test.rb.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lib/citron/chat.rb  | 12 ++++++++----
+ ps5/salvage_test.rb |  9 +++++++++
+ 2 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/lib/citron/chat.rb b/lib/citron/chat.rb
+index 0939cff..998d447 100644
+--- a/lib/citron/chat.rb
++++ b/lib/citron/chat.rb
+@@ -129,7 +129,8 @@ module Citron
+ 
+     def parse_call(text)
+       match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>(?:\s*<\/function>)*\s*\z/m.match(text) # ps5: extra </function> seen
+-      return unless match && (properties = @schemas[match[1]])
++      return unless match && (name = tool_name(match[1]))
++      properties = @schemas[name]
+       args = {}
+       rest = match[2]
+       until rest.empty?
+@@ -147,7 +148,7 @@ module Citron
+         args[key] = val
+         rest = param.post_match
+       end
+-      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: match[1], arguments: JSON.generate(args)}}
++      {id: "call_#{SecureRandom.hex(10)}", type: 'function', function: {name: name, arguments: JSON.generate(args)}}
+     end
+ 
+     # ps5: a low-bit model sometimes writes a call as text: no <tool_call> token, and "<bash>" for "<function=bash>".
+@@ -156,8 +157,8 @@ module Citron
+     def salvage_call(text, unclosed: false)
+       tail = text[-65536..] || text
+       open = unclosed ? '|(?:(?!<\/(?:parameter|function)>).)*\z' : ''
+-      m = /<(?:function=)?([A-Za-z0-9_.:-]+)>\s*((?:<parameter=[^>\n]+>(?:.*?<\/parameter>#{open})\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
+-      return unless m && @schemas[m[1]]
++      m = /<(?:function=)?([A-Za-z0-9_.:\/-]+)>\s*((?:<parameter=[^>\n]+>(?:.*?<\/parameter>#{open})\s*)+)(?:<\/function>\s*)?(?:<\/tool_call>\s*)?\z/m.match(tail)
++      return unless m && tool_name(m[1])
+       # Rebuild from the parameters found, skipping stray fragments between them (seen: "</parameter>\n<\n</parameter>").
+       params = m[2].scan(/<parameter=([^>\n]+)>\n?(.*?)(?:\n?<\/parameter>|\s*\z)/m).map { |k, v| "<parameter=#{k}>\n#{v}\n</parameter>" }
+       parse_call("<function=#{m[1]}>\n#{params.join("\n")}\n</function>")
+@@ -165,6 +166,9 @@ module Citron
+ 
+     private
+ 
++    # ps5: the model wrote <function=function/write> for the tool write. Drop the prefix only when the rest is a known tool.
++    def tool_name(name) = [name, name.sub(/\Afunctions?[\/.:]/, '')].find { |n| @schemas[n] }
++
+     def identifier?(s) = s.is_a?(String) && !s.empty? && !s.match?(/[<>\r\n]/)
+ 
+     def checked(text)
+diff --git a/ps5/salvage_test.rb b/ps5/salvage_test.rb
+index 6634f63..87f7a00 100644
+--- a/ps5/salvage_test.rb
++++ b/ps5/salvage_test.rb
+@@ -32,4 +32,13 @@ puts 'salvage 0006 ok'
+ shot = [{'type' => 'function', 'function' => {'name' => 'browser_screenshot', 'parameters' => {'type' => 'object', 'properties' => {}}}}]
+ c5 = Citron::Chat.new([{'role' => 'user', 'content' => 'hi'}], shot, 'auto').parse_call("\n<function=browser_screenshot>\n</function>\n</function>\n")
+ raise "doubled closer #{c5.inspect}" unless c5 && c5[:function][:arguments] == '{}'
++# ps5 0008: a "function/" prefix on the tool name (seen at xhigh in OpenCode, as a real <tool_call> token).
++pre = "\n<function=function/bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
++[chat.parse_call(pre), chat.salvage_call("<tool_call>#{pre}</tool_call>")].each do |c|
++  raise "prefix #{c.inspect}" unless c && c[:function][:name] == 'bash' && JSON.parse(c[:function][:arguments]) == {'command' => 'ls'}
++end
++raise 'unknown tool accepted' if chat.parse_call(pre.sub('/bash', '/nope')) || chat.parse_call(pre.sub('function/bash', 'other/bash'))
++own = [{'type' => 'function', 'function' => {'name' => 'function.bash', 'parameters' => {'type' => 'object', 'properties' => {}}}}, *tools]
++c6 = Citron::Chat.new([{'role' => 'user', 'content' => 'hi'}], own, 'auto').parse_call("<function=function.bash>\n</function>")
++raise "exact name lost #{c6.inspect}" unless c6 && c6[:function][:name] == 'function.bash'
+ puts %q(salvage ok)
+-- 
+2.53.0
+

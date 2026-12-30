@@ -270,6 +270,11 @@ citron-swift`) goes back to upstream Citron at 128k without a drafter.
   - closes and resumes a reply that stops inside the thought while tools are on, like the thinking budget does.
 - Patch `citron-rdna2/0007`: accepts a call closed with an extra `</function>` (seen as
   `<function=browser_screenshot></function></function>`).
+- Patch `citron-rdna2/0008` (Dec 29): accepts `<function=function/write>` as the tool `write`. Seen in OpenCode at `xhigh`, where
+  it ended a run after 7 minutes; the server parses calls for every harness, so Pi gets the fix too.
+- Patch `citron-rdna2/0009`: `CITRON_TOOL_REPAIR=0` in the profile turns all tool-call repairs off. They were made for mistakes seen with
+  Qwen4 at low bits, so turn them off if another model does not need them, if normal text gets turned into a tool call, or to
+  benchmark the model alone. On by default; restart the server after a change.
 - Test: `ruby ps5/salvage_test.rb` in `~/citron-mv`. With both patches the next game-building runs reached the end
   instead of stopping after a few steps.
 - Pi's `contextWindow` must match the server's `CTX`. With 131072 against 114688, Pi compacted too late and a long

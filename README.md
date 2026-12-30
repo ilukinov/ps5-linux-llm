@@ -147,6 +147,10 @@ Both setups install side by side (`~/citron` and `~/citron-mv`). Switch on the P
 setup the thinking cap is off by default; if the model sometimes thinks until the reply limit at `xhigh`, uncomment
 `CITRON_THINK_BUDGET` in its profile or use Pi's `high`.
 
+The current setup repairs broken tool calls that Qwen4 sometimes writes at low bits, such as `function/write` instead of
+`write`; without this, one typo ends an agent's run. To turn it off, for another model or if normal text gets turned into a
+tool call, set `CITRON_TOOL_REPAIR=0` in `~/profiles/citron-rdna2.env` and run `llama-profile citron-rdna2`.
+
 Other profiles (`llama-profile coding|long|swift|glimmer`) run llama.cpp instead; they need llama.cpp built with Vulkan
 (see [NOTES.md](NOTES.md) for flags, the `vulkan-top-k-rows/` port, which upstream has since superseded, and `upstream/` for
 the llama.cpp fixes).
@@ -182,7 +186,7 @@ recent speeds, GPU, memory, CPU, fan and temperatures. Go, standard library only
 
 | path | what |
 |---|---|
-| `citron-rdna2/` | patches 0001–0007 for MakerViking's RDNA2 fork, `add-head.py` for the drafter, its benchmark and check scripts |
+| `citron-rdna2/` | patches 0001–0009 for MakerViking's RDNA2 fork, `add-head.py` for the drafter, its benchmark and check scripts |
 | `citron/` | upstream Citron patches 0001–0011, `glslc-wrapper`, `quant_mmproj.py`, server benchmark scripts |
 | `ps5/` | systemd service and OOM drop-in, `run-llama.sh`, profiles, `llama-profile` |
 | `mac/` | client-side benchmarks (`suite.py`, `bench.py`, `think.py`), a restart helper and the `ps5` command |
