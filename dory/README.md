@@ -22,7 +22,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=ON
 
 Q8_0 at 2 loops: 25 -> 44. Prompt processing roughly doubled.
 
-**Agent test** (the `pi-soak` SQL-engine task, scored by 53 queries checked against `sqlite3`): it fails. Without a thinking
-cap two replies thought for the whole 16k-token limit and no engine was written; with an 8192-token cap it ran 62 min
-(~50 tok/s), wrote 402 lines that fail every query, and its own tests error. For comparison Muse-Glimmer at `high` scored
-52/53 and Qwen4-35B at `xhigh` 49/53. Fine for chat, too small for unattended coding.
+**Agent test** (the `pi-soak` SQL-engine task, scored by 53 queries checked against `sqlite3`): it fails.
+
+- Dec 24, stock Q4_K_M: **not a valid result.** llama-server was OOM-killed after 62 min, on step 4 of 13: it was started by
+  hand with the default 8 GiB prompt cache (`-cram`). Always run Dory with `-cram 0`.
+- Dec 29, an uncensored community build (Q8_0), 2 loops, 112k context, 32k replies, 12k thinking cap: a valid run, no server trouble. Stopped by hand
+  after 140 min with 3 of 28 steps done (CREATE, DROP, INSERT) and no working SELECT: 0/53. It mostly fought its own Python
+  syntax errors. About 22 min went on re-reading context.
+
+For comparison Muse-Glimmer at `high` scored 52/53 in 52 min and Qwen4-35B at `xhigh` 49/53 in 22 min. A one-file todo app
+did work (12 min, found and fixed its own bug in the browser).

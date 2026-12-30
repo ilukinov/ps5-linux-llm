@@ -255,7 +255,7 @@ citron-swift`) goes back to upstream Citron at 128k without a drafter.
 | Glimmer `xhigh` | 50 | ~85 min |
 | Qwen4-35B `high` | 46 | |
 | Qwen4-35B `xhigh` | 49 | |
-| Dory2.0-4B (see `dory/`) | 0 | 62 min |
+| Dory2.0-4B (Dec 24 run cut off by an OOM; valid rerun Dec 29, see `dory/`) | 0 | 140 min, stopped |
 
 - The ISTA GSQ-RCO IQ3_XXS of Glimmer runs at the same ~20 tok/s as the unsloth UD-IQ3_XXS.
 - Dory2.0-4B: Vulkan patch for rectangular gated delta net, 2.1-2.2x faster; details in `dory/README.md`.
